@@ -38,6 +38,11 @@ POSE_CONTROLS = [
     ('yaw_deg', 'Yaw', 'deg', -180.0, 180.0, DEFAULT_YAW_DEG, 1.0, 1),
 ]
 
+# The elbows stop at the straight arm, short of the G1's 1.676 rad limit: past
+# it the human's skeleton (g1_human.skeleton.ELBOW_STRAIGHT) bends the other
+# way and human_mapping retargets the elbow backwards.
+ELBOW_MAX = 1.38
+
 JOINT_GROUPS = {
     'Waist': [
         ('waist_yaw_joint', -2.094, 2.094, 0.0),
@@ -48,13 +53,13 @@ JOINT_GROUPS = {
         ('left_shoulder_pitch_joint', -2.471, 2.136, 0.35),
         ('left_shoulder_roll_joint', -1.271, 1.801, 0.18),
         ('left_shoulder_yaw_joint', -2.094, 2.094, 0.0),
-        ('left_elbow_joint', -0.838, 1.676, 0.87),
+        ('left_elbow_joint', -0.838, ELBOW_MAX, 0.87),
     ],
     'Right Arm': [
         ('right_shoulder_pitch_joint', -2.471, 2.136, 0.35),
         ('right_shoulder_roll_joint', -1.801, 1.271, -0.18),
         ('right_shoulder_yaw_joint', -2.094, 2.094, 0.0),
-        ('right_elbow_joint', -0.838, 1.676, 0.87),
+        ('right_elbow_joint', -0.838, ELBOW_MAX, 0.87),
     ],
 }
 

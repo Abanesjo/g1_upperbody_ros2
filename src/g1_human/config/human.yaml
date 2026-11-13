@@ -18,6 +18,12 @@ g1_human_node:
     sphere_radius_gain: 1.0
     human_radius_scale: 1.0
 
+    # The human as a ZED body-tracking skeleton (BODY_18), for zedx's
+    # human_mapping. publish_skeletons is a launch argument; the manual launch
+    # sets human_id and skeleton_confidence per human.
+    human_id: 0                  # tracking id (Object.label_id)
+    skeleton_confidence: 90.0
+
 human_crowd_node:
   ros__parameters:
     # min_speed and max_speed are launch arguments of g1_human_crowd.launch.xml
@@ -27,3 +33,12 @@ human_crowd_node:
     publish_viz: true
     marker_rate: 10.0            # /human/collider_markers [Hz]
     human_radius_scale: 1.0
+
+    # ZED body-tracking skeletons (BODY_18) of the first skeleton_max_humans
+    # humans, for zedx's human_mapping, which follows the most confident body.
+    # publish_skeletons is a launch argument.
+    skeleton_max_humans: 5
+    # The gap is three times human_mapping's selection_switch_margin, so it
+    # returns to human 0 whenever it has had to follow another human.
+    skeleton_confidence_primary: 90.0   # human 0
+    skeleton_confidence_other: 60.0

@@ -34,6 +34,11 @@ install(PROGRAMS
   RENAME human_crowd_node
   DESTINATION lib/${PROJECT_NAME}
 )
+install(PROGRAMS
+  scripts/skeleton_merge_node.py
+  RENAME skeleton_merge_node
+  DESTINATION lib/${PROJECT_NAME}
+)
 
 if(BUILD_TESTING)
   find_package(ament_cmake_pytest REQUIRED)
@@ -51,6 +56,15 @@ if(BUILD_TESTING)
   )
   ament_add_pytest_test(test_crowd
     test/test_crowd.py
+  )
+  ament_add_pytest_test(test_skeleton
+    test/test_skeleton.py
+  )
+  ament_add_pytest_test(test_skeleton_merge
+    test/test_skeleton_merge.py
+  )
+  ament_add_pytest_test(test_exclusive_publisher
+    test/test_exclusive_publisher.py
   )
 endif()
 

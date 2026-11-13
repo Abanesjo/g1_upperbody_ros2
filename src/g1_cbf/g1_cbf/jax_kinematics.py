@@ -23,6 +23,8 @@ import numpy as np
 import jax
 import jax.numpy as jnp
 
+from g1_cbf.joints import CONTROLLED_JOINT_DEFAULTS, CONTROLLED_JOINTS
+
 # ---------------------------------------------------------------------------
 # Rotation / transform helpers
 # ---------------------------------------------------------------------------
@@ -282,21 +284,9 @@ COLLISION_PAIR_INDICES = [
 ]
 N_SELF_PAIRS = len(COLLISION_PAIR_INDICES)
 
-# CBF-controlled joint names (for ROS2 message parsing), in MJLab upper-body
-# command order with wrists omitted.
-CONTROLLED_JOINTS = [
-    'waist_yaw_joint',
-    'waist_roll_joint',
-    'waist_pitch_joint',
-    'left_shoulder_pitch_joint',
-    'left_shoulder_roll_joint',
-    'left_shoulder_yaw_joint',
-    'left_elbow_joint',
-    'right_shoulder_pitch_joint',
-    'right_shoulder_roll_joint',
-    'right_shoulder_yaw_joint',
-    'right_elbow_joint',
-]
+# CONTROLLED_JOINTS (the CBF-controlled joint names) and
+# CONTROLLED_JOINT_DEFAULTS are defined in g1_cbf.joints, which does not load
+# JAX, and imported at the top of this file.
 N_CONTROLLED_JOINTS = len(CONTROLLED_JOINTS)
 
 # Joint limits (rad) of the controlled joints, from the URDF.
@@ -326,20 +316,6 @@ CONTROLLED_JOINT_TARGET_LIMITS = np.array(
     dtype=np.float64,
 )
 
-CONTROLLED_JOINT_DEFAULTS = np.array([
-    0.0,   # waist_yaw
-    0.0,   # waist_roll
-    0.0,   # waist_pitch
-    0.35,  # left_shoulder_pitch
-    0.18,  # left_shoulder_roll
-    0.0,   # left_shoulder_yaw
-    0.87,  # left_elbow
-    0.35,  # right_shoulder_pitch
-    -0.18, # right_shoulder_roll
-    0.0,   # right_shoulder_yaw
-    0.87,  # right_elbow
-], dtype=np.float64)
-
 # Leg joint names (for extracting from /joint_states)
 LEG_JOINTS = [
     'left_hip_pitch_joint',
@@ -364,16 +340,29 @@ N_HUMAN_CAPSULES = 1100
 # Forward kinematics
 # ---------------------------------------------------------------------------
 
-def fk_body_transforms(q, q_legs):
-    """Compute 4x4 world-frame transforms for each collision body's offset frame.
+# Joint frames whose origins joint_origins returns, in this order. The
+# shoulder is the shoulder-roll joint: from there the upper arm is a rigid
+# vector that turns with shoulder pitch and roll, which the shoulder-pitch
+# origin (38 mm further in, on the tilted pitch axis) is not. The wrist is
+# the wrist-roll joint and the hip the hip-pitch joint.
+JOINT_ORIGIN_NAMES = (
+    'left_shoulder', 'left_elbow', 'left_wrist',
+    'right_shoulder', 'right_elbow', 'right_wrist',
+    'left_hip', 'right_hip',
+)
 
-    Args:
-        q: (11,) controlled joint positions.
-        q_legs: (6,) leg joint positions [L_hip_pitch, L_hip_roll,
-                L_hip_yaw, R_hip_pitch, R_hip_roll, R_hip_yaw].
+# Height above the pelvis origin of the point the torso leans about: midway
+# between the waist roll and waist pitch joints.
+WAIST_BEND_HEIGHT = float(
+    _T_WAIST_YAW_TO_ROLL[2, 3] + 0.5 * _T_ROLL_TO_PITCH[2, 3]
+)
 
-    Returns:
-        Tuple of transforms (4x4 each), ordered per BODY_NAMES.
+
+def _fk_chain(q, q_legs):
+    """Walk the kinematic chain once.
+
+    Returns the collision body transforms of fk_body_transforms and the
+    joint origins of joint_origins.
     """
     # Waist chain: pelvis → waist_yaw(q0) → waist_roll(q1) → waist_pitch(q2) → torso
     T = _T_PELVIS_TO_WAIST_YAW  # waist_yaw origin (identity)
@@ -397,6 +386,7 @@ def fk_body_transforms(q, q_legs):
     T_l_elbow_frame = _joint_T_y(T, q[6])  # left_elbow → left_elbow_link
     T_l_arm = T_l_elbow_frame @ _OFFSET_L_ARM
     T = T_l_elbow_frame @ _T_L_ELBOW_TO_WRIST_ROLL
+    p_l_wrist = T[:3, 3]
     # left wrist roll/pitch/yaw are fixed at neutral for CBF geometry.
     T = T @ _T_L_WRIST_ROLL_TO_PITCH
     T = T @ _T_L_WRIST_PITCH_TO_YAW
@@ -415,6 +405,7 @@ def fk_body_transforms(q, q_legs):
     T_r_elbow_frame = _joint_T_y(T, q[10])  # right_elbow → right_elbow_link
     T_r_arm = T_r_elbow_frame @ _OFFSET_R_ARM
     T = T_r_elbow_frame @ _T_R_ELBOW_TO_WRIST_ROLL
+    p_r_wrist = T[:3, 3]
     # right wrist roll/pitch/yaw are fixed at neutral for CBF geometry.
     T = T @ _T_R_WRIST_ROLL_TO_PITCH
     T = T @ _T_R_WRIST_PITCH_TO_YAW
@@ -438,10 +429,45 @@ def fk_body_transforms(q, q_legs):
     T_r_hip_yaw = _joint_T_z(T, q_legs[5])
     T_r_thigh = T_r_hip_yaw @ _OFFSET_R_THIGH
 
-    return (
+    bodies = (
         T_torso, T_l_arm, T_r_arm, T_l_shoulder, T_r_shoulder,
         T_l_thigh, T_r_thigh, T_l_hand, T_r_hand,
     )
+    origins = (
+        T_l_shoulder_frame[:3, 3], T_l_elbow_frame[:3, 3], p_l_wrist,
+        T_r_shoulder_frame[:3, 3], T_r_elbow_frame[:3, 3], p_r_wrist,
+        _T_PELVIS_TO_L_HIP_PITCH[:3, 3], _T_PELVIS_TO_R_HIP_PITCH[:3, 3],
+    )
+    return bodies, origins
+
+
+def fk_body_transforms(q, q_legs):
+    """Compute 4x4 world-frame transforms for each collision body's offset frame.
+
+    Args:
+        q: (11,) controlled joint positions.
+        q_legs: (6,) leg joint positions [L_hip_pitch, L_hip_roll,
+                L_hip_yaw, R_hip_pitch, R_hip_roll, R_hip_yaw].
+
+    Returns:
+        Tuple of transforms (4x4 each), ordered per BODY_NAMES.
+    """
+    return _fk_chain(q, q_legs)[0]
+
+
+def joint_origins(q, q_legs=None):
+    """Joint origins in the pelvis frame, for building a skeleton.
+
+    Args:
+        q: (11,) controlled joint positions.
+        q_legs: (6,) leg joint positions, or None for zeros (neutral).
+
+    Returns:
+        (8, 3) positions, ordered per JOINT_ORIGIN_NAMES.
+    """
+    if q_legs is None:
+        q_legs = jnp.zeros(N_LEG_JOINTS)
+    return jnp.stack(_fk_chain(q, q_legs)[1])
 
 
 def capsule_endpoints_all(q, q_legs=None):

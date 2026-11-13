@@ -51,12 +51,19 @@ class TfPoseLookup:
     """Lookup the latest transform between two configured frames."""
 
     def __init__(self, node, target_frame, source_frame, timeout_sec,
-                 future_tolerance_sec=DEFAULT_FUTURE_TOLERANCE_SEC):
+                 future_tolerance_sec=DEFAULT_FUTURE_TOLERANCE_SEC,
+                 buffer=None):
         self._node = node
         self.target_frame = normalize_frame(target_frame)
         self.source_frame = normalize_frame(source_frame)
         self._timeout = Duration(seconds=max(0.0, float(timeout_sec)))
         self._future_tolerance_sec = max(0.0, float(future_tolerance_sec))
+        if buffer is not None:
+            # A second frame pair on the same node reads the first lookup's
+            # buffer, so the node keeps a single listener thread.
+            self._buffer = buffer
+            self._listener = None
+            return
         self._buffer = Buffer()
         # On a thread of its own, with a private node (None): on the owning
         # node's executor, a control tick lets only a few /tf messages through

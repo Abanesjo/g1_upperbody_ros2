@@ -20,6 +20,7 @@ from rclpy.qos import (
     ReliabilityPolicy,
 )
 from sensor_msgs.msg import JointState
+from std_msgs.msg import Float64
 from tf2_ros import TransformException
 
 from g1_cbf.cbf_config import G1CmdVelCBFConfig
@@ -69,6 +70,9 @@ class CmdVelCBFNode(Node):
         self.declare_parameter('tf_timeout_sec', 0.0)
         self.declare_parameter('max_iter', 100)
         self.declare_parameter('solver_tol', 1e-3)
+        self.declare_parameter('base_yaw_cbf', False)
+        self.declare_parameter('max_yaw_rate', 1.0)
+        self.declare_parameter('yaw_rate_timeout_sec', 0.2)
 
         self._dt = float(self.get_parameter('dt').value)
         self._area_cbf = bool(self.get_parameter('area_cbf').value)
@@ -115,6 +119,11 @@ class CmdVelCBFNode(Node):
         )
         self._max_iter = int(self.get_parameter('max_iter').value)
         self._solver_tol = float(self.get_parameter('solver_tol').value)
+        self._base_yaw_cbf = bool(self.get_parameter('base_yaw_cbf').value)
+        self._max_yaw_rate = float(self.get_parameter('max_yaw_rate').value)
+        self._yaw_rate_timeout_sec = float(
+            self.get_parameter('yaw_rate_timeout_sec').value
+        )
 
         self._validate_params()
 
@@ -126,7 +135,8 @@ class CmdVelCBFNode(Node):
             f'head_collider_radius={self._head_collider_radius}, '
             f'area_cbf={self._area_cbf}, '
             f'lin_vel_x={self._lin_vel_x_limits}, '
-            f'lin_vel_y={self._lin_vel_y_limits}'
+            f'lin_vel_y={self._lin_vel_y_limits}, '
+            f'base_yaw_cbf={self._base_yaw_cbf}'
         )
 
         self._build_cbf()
@@ -141,6 +151,8 @@ class CmdVelCBFNode(Node):
         self._human_endpoint_radii = None
         self._human_endpoint_mask = None
         self._last_human_time = None
+        self._yaw_rate_safe = None
+        self._yaw_rate_safe_time = None
         self._workspace_state = (
             np.zeros(2, dtype=np.float64),
             False,
@@ -170,6 +182,10 @@ class CmdVelCBFNode(Node):
             WorkspaceState, '/cbf/workspace_state',
             self._workspace_state_cb, workspace_state_qos,
         )
+        if self._base_yaw_cbf:
+            self.create_subscription(
+                Float64, '/cbf/yaw_rate_safe', self._yaw_rate_safe_cb, qos,
+            )
         self._cmd_pub = self.create_publisher(
             Twist, '/cmd_vel_safe', qos,
         )
@@ -211,6 +227,17 @@ class CmdVelCBFNode(Node):
             raise ValueError('max_iter must be positive')
         if self._solver_tol <= 0.0:
             raise ValueError('solver_tol must be positive')
+        if not np.isfinite(self._max_yaw_rate) or self._max_yaw_rate <= 0.0:
+            raise ValueError('max_yaw_rate must be finite and positive')
+        # Zero is rejected, not read as "no timeout" like state_timeout_sec:
+        # an old yaw rate must never stay in use.
+        if (
+            not np.isfinite(self._yaw_rate_timeout_sec)
+            or self._yaw_rate_timeout_sec <= 0.0
+        ):
+            raise ValueError(
+                'yaw_rate_timeout_sec must be finite and positive'
+            )
 
     def _build_cbf(self):
         self.get_logger().info(
@@ -265,6 +292,10 @@ class CmdVelCBFNode(Node):
 
     def _cmd_vel_cb(self, msg: Twist):
         self._latest_cmd = msg
+
+    def _yaw_rate_safe_cb(self, msg: Float64):
+        self._yaw_rate_safe = float(msg.data)
+        self._yaw_rate_safe_time = self.get_clock().now()
 
     def _workspace_state_cb(self, msg: WorkspaceState):
         center_xy = np.array([
@@ -359,7 +390,7 @@ class CmdVelCBFNode(Node):
         safe_msg = Twist()
         safe_msg.angular.x = cmd.angular.x
         safe_msg.angular.y = cmd.angular.y
-        safe_msg.angular.z = cmd.angular.z
+        safe_msg.angular.z = self._safe_yaw_rate(cmd.angular.z)
 
         area_cbf = bool(self.get_parameter('area_cbf').value)
         cmd_vel_cbf_enabled = bool(
@@ -394,6 +425,32 @@ class CmdVelCBFNode(Node):
         safe_msg.linear.y = float(safe_xy[1])
         safe_msg.linear.z = cmd.linear.z
         self._cmd_pub.publish(safe_msg)
+
+    def _safe_yaw_rate(self, commanded):
+        """Yaw rate from the upper-body QP while fresh, else the command."""
+        if not self._base_yaw_cbf:
+            return commanded
+        if (
+            self._yaw_rate_safe_time is not None
+            and np.isfinite(self._yaw_rate_safe)
+        ):
+            age = (
+                self.get_clock().now() - self._yaw_rate_safe_time
+            ).nanoseconds * 1e-9
+            if 0.0 <= age <= self._yaw_rate_timeout_sec:
+                return float(np.clip(
+                    self._yaw_rate_safe,
+                    -self._max_yaw_rate,
+                    self._max_yaw_rate,
+                ))
+        if commanded != 0.0:
+            self.get_logger().warn(
+                'base_yaw_cbf is on, but /cbf/yaw_rate_safe is missing, '
+                'stale or not finite; passing the commanded yaw rate '
+                'through unfiltered',
+                throttle_duration_sec=5.0,
+            )
+        return commanded
 
     def _state_ready(self):
         pose, reason = self._tf_pose_lookup.lookup()

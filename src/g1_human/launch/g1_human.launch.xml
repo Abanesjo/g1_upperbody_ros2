@@ -4,13 +4,21 @@
   <arg name="human_y" default="0.0"/>
   <arg name="human_yaw" default="0.0"/>
   <arg name="human_yaw_deg" default="0.0"/>
+  <!-- The human as a ZED body-tracking skeleton, on the topic
+       zedx_driver_ros2's human_mapping reads. Off by default: next to a real
+       ZED fusion node, which publishes the same topic, human_mapping would
+       mix the simulated human with the tracked people. -->
+  <arg name="publish_skeletons" default="false"/>
+  <arg name="skeleton_topic" default="/zed_fusion/body_trk/skeletons"/>
 
   <node pkg="g1_human" exec="g1_human_node" name="g1_human_node" output="screen">
     <param from="$(find-pkg-share g1_human)/config/human.yaml"/>
     <param name="human_x" value="$(var human_x)"/>
     <param name="human_y" value="$(var human_y)"/>
     <param name="human_yaw" value="$(var human_yaw)"/>
+    <param name="publish_skeletons" value="$(var publish_skeletons)"/>
     <param name="use_sim_time" value="$(var use_sim_time)"/>
+    <remap from="/human/skeletons" to="$(var skeleton_topic)"/>
   </node>
 
   <node pkg="g1_human" exec="human_control_gui" name="human_control_gui" output="screen">

@@ -7,10 +7,15 @@ Supports two collision geometry modes:
 State z = (11,) controlled joint positions.
 Control u = (11,) joint velocities.
 Dynamics: z_dot = u  (f=0, g=I, relative degree 1).
+
+With base_yaw_control the state and the control get a 12th entry: the base
+yaw psi about the pelvis z axis, measured from the current pelvis heading
+(so it is evaluated at 0), and its rate.
 """
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from cbfpy import CBFConfig
 from dpax.endpoints import proximity
@@ -51,6 +56,9 @@ class G1CollisionCBFConfig(CBFConfig):
         external_torso_gamma: float = None,
         external_pair_slots: int = None,
         internal_pair_slots: int = None,
+        cost_weights=None,
+        base_yaw_control: bool = False,
+        max_yaw_rate: float = 1.0,
     ):
         if internal_gamma <= 0.0 or external_gamma <= 0.0:
             raise ValueError('internal_gamma and external_gamma must be positive')
@@ -125,6 +133,33 @@ class G1CollisionCBFConfig(CBFConfig):
             self.num_external_barriers = self.external_pair_slots
         self.num_head_circle_barriers = 1
 
+        self.base_yaw_control = bool(base_yaw_control)
+        self.num_controls = N_CONTROLLED_JOINTS + int(self.base_yaw_control)
+        u_max = max_velocity * np.ones(N_CONTROLLED_JOINTS)
+        if self.base_yaw_control:
+            max_yaw_rate = float(max_yaw_rate)
+            if not np.isfinite(max_yaw_rate) or max_yaw_rate <= 0.0:
+                raise ValueError('max_yaw_rate must be finite and positive')
+            u_max = np.append(u_max, max_yaw_rate)
+
+        # The QP minimizes sum_i w_i (u_i - u_des_i)^2, so a larger weight
+        # makes that control deviate less from its nominal value. Set before
+        # super().__init__, which evaluates P.
+        if cost_weights is None:
+            weights = np.ones(self.num_controls)
+        else:
+            weights = np.asarray(cost_weights, dtype=np.float64)
+        if weights.shape != (self.num_controls,):
+            raise ValueError(
+                f'cost_weights must have {self.num_controls} entries, '
+                f'got shape {weights.shape}'
+            )
+        if not np.all(np.isfinite(weights) & (weights > 0.0)):
+            raise ValueError('cost_weights must be finite and positive')
+        self.cost_weights = weights
+        self._qp_P = jnp.asarray(2.0 * np.diag(weights))
+        self._qp_q_gain = jnp.asarray(-2.0 * weights)
+
         self.alpha_gains = jnp.concatenate([
             internal_gamma * jnp.ones(self.num_internal_barriers),
             external_gamma * jnp.ones(self.num_external_barriers),
@@ -146,10 +181,10 @@ class G1CollisionCBFConfig(CBFConfig):
         dummy_head_circle_enabled = jnp.array(False)
 
         super().__init__(
-            n=N_CONTROLLED_JOINTS,
-            m=N_CONTROLLED_JOINTS,
-            u_min=-max_velocity * jnp.ones(N_CONTROLLED_JOINTS),
-            u_max=max_velocity * jnp.ones(N_CONTROLLED_JOINTS),
+            n=self.num_controls,
+            m=self.num_controls,
+            u_min=-u_max,
+            u_max=u_max,
             relax_qp=True,
             cbf_relaxation_penalty=1e4,
             solver_tol=solver_tol,
@@ -170,10 +205,16 @@ class G1CollisionCBFConfig(CBFConfig):
         )
 
     def f(self, z, *args, **kwargs):
-        return jnp.zeros(N_CONTROLLED_JOINTS)
+        return jnp.zeros(self.num_controls)
 
     def g(self, z, *args, **kwargs):
-        return jnp.eye(N_CONTROLLED_JOINTS)
+        return jnp.eye(self.num_controls)
+
+    def P(self, z, u_des, *args, **kwargs):
+        return self._qp_P
+
+    def q(self, z, u_des, *args, **kwargs):
+        return self._qp_q_gain * u_des
 
     def h_1(self, z, q_legs, human_capsules, active_pair_indices,
             active_pair_mask, active_internal_indices, active_internal_mask,
@@ -240,7 +281,8 @@ class G1CollisionCBFConfig(CBFConfig):
                      active_pair_mask, pelvis_position, pelvis_quat,
                      workspace_center_xy, world_circle_radius,
                      head_collider_radius, head_circle_enabled):
-        a_robot, b_robot = capsule_endpoints_all(z, q_legs)
+        q, base_yaw = self._split_state(z)
+        a_robot, b_robot = capsule_endpoints_all(q, q_legs)
         barriers = []
 
         for i, j in COLLISION_PAIR_INDICES:
@@ -261,10 +303,16 @@ class G1CollisionCBFConfig(CBFConfig):
             self.external_torso_margin_phi,
             self.external_margin_phi,
         )
+        human_a = human_capsules[j, :3]
+        human_b = human_capsules[j, 3:6]
+        if base_yaw is not None:
+            # The capsules are in the pelvis frame: when the base turns by
+            # psi they turn by -psi in it.
+            human_a = self._rotate_z(human_a, -base_yaw)
+            human_b = self._rotate_z(human_b, -base_yaw)
         external = jax.vmap(self._capsule_barrier)(
             RADII[i], a_robot[i], b_robot[i],
-            human_capsules[j, 6], human_capsules[j, :3],
-            human_capsules[j, 3:6],
+            human_capsules[j, 6], human_a, human_b,
             margin,
         )
         external = jnp.where(active_pair_mask, external, 1.0)
@@ -277,6 +325,7 @@ class G1CollisionCBFConfig(CBFConfig):
             world_circle_radius,
             head_collider_radius,
             head_circle_enabled,
+            base_yaw,
         )
 
         return jnp.concatenate([
@@ -292,7 +341,8 @@ class G1CollisionCBFConfig(CBFConfig):
                     active_internal_mask, pelvis_position, pelvis_quat,
                     workspace_center_xy, world_circle_radius,
                     head_collider_radius, head_circle_enabled):
-        a_robot, b_robot = capsule_endpoints_all(z, q_legs)
+        q, base_yaw = self._split_state(z)
+        a_robot, b_robot = capsule_endpoints_all(q, q_legs)
         rg = self.radius_gain
         barriers = []
 
@@ -300,6 +350,9 @@ class G1CollisionCBFConfig(CBFConfig):
         h_a = human_capsules[:, :3]
         h_b = human_capsules[:, 3:6]
         h_r = human_capsules[:, 6]
+        if base_yaw is not None:
+            h_a = self._rotate_z(h_a, -base_yaw)
+            h_b = self._rotate_z(h_b, -base_yaw)
         robot_centers = self._padded_sphere_centers(
             a_robot, b_robot, self.sphere_counts, self.max_robot_spheres,
         )
@@ -357,14 +410,34 @@ class G1CollisionCBFConfig(CBFConfig):
             world_circle_radius,
             head_collider_radius,
             head_circle_enabled,
+            base_yaw,
         ))
 
         return jnp.array(barriers)
 
+    def _split_state(self, z):
+        """Joint positions and the base yaw (None without base_yaw_control)."""
+        if self.base_yaw_control:
+            return z[:N_CONTROLLED_JOINTS], z[N_CONTROLLED_JOINTS]
+        return z, None
+
+    @staticmethod
+    def _rotate_z(points, angle):
+        """Rotate (..., 3) points about the z axis."""
+        c = jnp.cos(angle)
+        s = jnp.sin(angle)
+        x = points[..., 0]
+        y = points[..., 1]
+        return jnp.stack(
+            [c * x - s * y, s * x + c * y, points[..., 2]], axis=-1,
+        )
+
     def _head_circle_barrier(self, head_center_pelvis, pelvis_position,
                              pelvis_quat, workspace_center_xy,
                              world_circle_radius, head_collider_radius,
-                             head_circle_enabled):
+                             head_circle_enabled, base_yaw=None):
+        if base_yaw is not None:
+            head_center_pelvis = self._rotate_z(head_center_pelvis, base_yaw)
         head_center_world = (
             pelvis_position
             + self._quat_rotate(pelvis_quat, head_center_pelvis)

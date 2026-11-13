@@ -7,6 +7,16 @@ services:
     container_name: g1_upperbody_ros2
     network_mode: host
     privileged: true
+    # Real-time budget of the container, in microseconds per second. A kernel
+    # with CONFIG_RT_GROUP_SCHED on cgroup v1, such as the G1's onboard Jetson,
+    # gives every cgroup below the root a budget of 0, so `chrt -r 20` (the
+    # bringup launches' rt_prefix) fails with "Operation not permitted", even
+    # as root in a privileged container. Run ./setup_host_rt.sh once on such a
+    # host: it gives Docker's parent cgroup a budget and writes
+    # G1_CPU_RT_RUNTIME into .env next to this file. The default of 0 leaves
+    # the budget alone, because Docker refuses to start a container with any
+    # other value on a kernel without real-time group scheduling.
+    cpu_rt_runtime: ${G1_CPU_RT_RUNTIME:-0}
     environment:
       DISPLAY: ${DISPLAY}
     volumes: 

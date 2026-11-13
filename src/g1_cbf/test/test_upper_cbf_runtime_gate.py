@@ -5,8 +5,9 @@ from types import MethodType, SimpleNamespace
 
 import numpy as np
 import pytest
-from g1_cbf import tf_pose
+from g1_cbf import jax_kinematics, tf_pose
 from g1_cbf_msg.msg import Capsule, CapsuleArray, WorkspaceState
+from geometry_msgs.msg import Twist
 from rclpy.time import Time
 from std_msgs.msg import Bool
 
@@ -18,11 +19,12 @@ _SPEC.loader.exec_module(_MODULE)
 
 
 class _Publisher:
-    def __init__(self):
+    def __init__(self, subscription_count=1):
         self.messages = []
+        self.subscription_count = subscription_count
 
     def get_subscription_count(self):
-        return 1
+        return self.subscription_count
 
     def publish(self, msg):
         self.messages.append(msg)
@@ -92,6 +94,7 @@ def test_required_missing_localization_holds_before_filter_or_qp():
         q_des_filtered=np.full_like(measured, 0.7),
         q_cbf_target=np.full_like(measured, 0.6),
         _cbf_enabled=True,
+        _base_yaw_cbf=False,
         _workspace_state=(np.zeros(2), True, 1),
         cmd_pub=command_pub,
         active_pairs_pub=active_pairs_pub,
@@ -449,6 +452,7 @@ def test_external_disabled_tick_keeps_internal_cbf_and_solver_active():
         q_cbf_target=np.zeros(joint_count),
         _cbf_enabled=True,
         _external_enabled=False,
+        _base_yaw_cbf=False,
         _human_capsules=cached_humans,
         _workspace_state=(np.zeros(2), False, 0),
         cbf=FakeCBF(),
@@ -520,6 +524,7 @@ def _targetless_tick_node(default_pose_without_targets):
         q_des_filtered=None,
         q_cbf_target=None,
         _cbf_enabled=True,
+        _base_yaw_cbf=False,
         _default_pose_logged=False,
         _workspace_state=(np.zeros(2), False, 0),
         cbf=FakeCBF(),
@@ -759,3 +764,478 @@ def test_upper_area_barrier_is_translation_invariant():
     original = barrier([1.0, 2.0], [0.5, 1.5])
     shifted = barrier([4.0, -2.0], [3.5, -2.5])
     assert float(shifted) == pytest.approx(float(original))
+
+
+# ----------------------------------------------------------------------
+# Base yaw rate as a 12th control, and the weighted QP cost
+# ----------------------------------------------------------------------
+
+def _base_yaw_tick_node(solver_output):
+    """A node in control with base_yaw_cbf on and a faked 12-control QP."""
+    node, _solver_u_des, command_pub, _logger = _targetless_tick_node(True)
+    solver_calls = []
+    selector_states = []
+
+    class FakeCBF:
+        def safety_filter(self, z, u_des, yaw_limits, *args):
+            # The 12 barrier arguments follow, as without the yaw control.
+            assert len(args) == 12
+            solver_calls.append(
+                (np.asarray(z), np.asarray(u_des), np.asarray(yaw_limits))
+            )
+            return _MODULE.jnp.asarray(solver_output)
+
+    select_external = node._select_active_external_pairs
+    select_internal = node._select_active_internal_pairs
+
+    def recording_select_external(z, *args):
+        selector_states.append(np.asarray(z))
+        return select_external(z, *args)
+
+    def recording_select_internal(z, *args):
+        selector_states.append(np.asarray(z))
+        return select_internal(z, *args)
+
+    node.cbf = FakeCBF()
+    node.q_ctrl = np.linspace(-0.2, 0.2, len(_MODULE.CONTROLLED_JOINTS))
+    node._select_active_external_pairs = recording_select_external
+    node._select_active_internal_pairs = recording_select_internal
+    node._base_yaw_cbf = True
+    node._base_yaw_slow_only = True
+    node._max_yaw_rate = 1.0
+    node._yaw_cmd_timeout_sec = 0.2
+    node._yaw_cmd = 0.8
+    # The stub clock reads 7.0 s.
+    node._yaw_cmd_time = Time(seconds=6.95)
+    node.yaw_rate_pub = _Publisher()
+    for name in ('_nominal_yaw_rate', '_yaw_limits'):
+        setattr(node, name, MethodType(getattr(_MODULE.G1CBFNode, name), node))
+    return node, solver_calls, selector_states, command_pub
+
+
+def test_base_yaw_tick_solves_twelve_controls_and_integrates_eleven_joints():
+    joint_count = len(_MODULE.CONTROLLED_JOINTS)
+    solver_output = np.append(np.linspace(0.1, 1.1, joint_count), 0.37)
+    node, solver_calls, selector_states, command_pub = _base_yaw_tick_node(
+        solver_output,
+    )
+    measured = node.q_ctrl.copy()
+
+    _MODULE.G1CBFNode._tick(node)
+
+    assert len(solver_calls) == 1
+    z, u_des, yaw_limits = solver_calls[0]
+    # Full authority, and the yaw rate may only go from the command to zero.
+    assert yaw_limits.dtype == np.float64
+    assert yaw_limits == pytest.approx([1.0, 0.0, 0.8])
+    assert z.shape == (joint_count + 1,)
+    assert z[:joint_count] == pytest.approx(measured)
+    assert z[joint_count] == 0.0
+    assert u_des.shape == (joint_count + 1,)
+    # K = 1 towards the default pose for the joints, /cmd_vel for the yaw.
+    assert u_des[:joint_count] == pytest.approx(
+        _MODULE.CONTROLLED_JOINT_DEFAULTS - measured
+    )
+    assert u_des[joint_count] == pytest.approx(0.8)
+    # Pair selection keeps working on the joints alone.
+    assert [state.shape for state in selector_states] == [(joint_count,)] * 2
+
+    assert [msg.data for msg in node.yaw_rate_pub.messages] == [0.37]
+    assert node.q_cbf_target.shape == (joint_count,)
+    assert node.q_cbf_target == pytest.approx(
+        measured + 0.01 * solver_output[:joint_count]
+    )
+    assert len(command_pub.messages) == 1
+    command = command_pub.messages[0]
+    assert command.name == list(_MODULE.CONTROLLED_JOINTS)
+    assert command.position == pytest.approx(node.q_cbf_target)
+    assert command.velocity == pytest.approx(solver_output[:joint_count])
+
+
+@pytest.mark.parametrize('bad_index', [0, len(_MODULE.CONTROLLED_JOINTS)])
+def test_base_yaw_rate_is_not_published_for_a_non_finite_solution(bad_index):
+    solver_output = np.zeros(len(_MODULE.CONTROLLED_JOINTS) + 1)
+    solver_output[bad_index] = np.nan
+    node, solver_calls, _states, _command_pub = _base_yaw_tick_node(
+        solver_output,
+    )
+
+    _MODULE.G1CBFNode._tick(node)
+
+    assert len(solver_calls) == 1
+    assert node.yaw_rate_pub.messages == []
+
+
+@pytest.mark.parametrize(
+    (
+        'slow_only', 'yaw_cmd', 'subscribers', 'solver_yaw',
+        'expected_limits', 'expected_yaw',
+    ),
+    [
+        (True, 0.8, 1, -0.05, [1.0, 0.0, 0.8], 0.0),
+        (True, 0.8, 1, 0.9, [1.0, 0.0, 0.8], 0.8),
+        (True, -0.4, 1, -0.1, [1.0, -0.4, 0.0], -0.1),
+        (True, -0.4, 1, 0.3, [1.0, -0.4, 0.0], 0.0),
+        (True, 0.0, 1, 1e-4, [0.0, -1.0, 1.0], 0.0),
+        (False, 0.0, 1, -0.6, [1.0, -1.0, 1.0], -0.6),
+        (False, 0.8, 1, 1.2, [1.0, -1.0, 1.0], 1.0),
+        (True, 0.8, 0, 0.8003, [0.0, -1.0, 1.0], 0.8),
+        (False, 0.8, 0, 0.8003, [0.0, -1.0, 1.0], 0.8),
+    ],
+    ids=[
+        'slow-only-cannot-reverse', 'slow-only-cannot-speed-up',
+        'slow-only-negative-command', 'slow-only-negative-cannot-reverse',
+        'slow-only-neutral-stick', 'free-starts-a-turn', 'free-clamped',
+        'no-subscriber-slow-only', 'no-subscriber-free',
+    ],
+)
+def test_base_yaw_authority_and_bounds(
+        slow_only, yaw_cmd, subscribers, solver_yaw, expected_limits,
+        expected_yaw):
+    solver_output = np.append(
+        np.zeros(len(_MODULE.CONTROLLED_JOINTS)), solver_yaw,
+    )
+    node, solver_calls, _states, _command_pub = _base_yaw_tick_node(
+        solver_output,
+    )
+    node._base_yaw_slow_only = slow_only
+    node._yaw_cmd = yaw_cmd
+    node.yaw_rate_pub = _Publisher(subscription_count=subscribers)
+    logger = node.get_logger()
+    logged_before = len(logger.messages)
+
+    _MODULE.G1CBFNode._tick(node)
+
+    _z, u_des, yaw_limits = solver_calls[0]
+    assert u_des[-1] == pytest.approx(yaw_cmd)
+    assert yaw_limits == pytest.approx(expected_limits)
+    assert [msg.data for msg in node.yaw_rate_pub.messages] == pytest.approx(
+        [expected_yaw]
+    )
+    warnings = [
+        message for message in logger.messages[logged_before:]
+        if 'no subscriber' in message
+    ]
+    assert len(warnings) == (1 if subscribers == 0 else 0)
+
+
+@pytest.mark.parametrize(
+    ('cbf_enabled', 'expected_yaw'), [(False, []), (True, [0.0])],
+    ids=['disabled', 'localization-hold'],
+)
+def test_base_yaw_rate_without_a_qp_solve(cbf_enabled, expected_yaw):
+    """Silent while the CBF is off; a localization hold stops the turn."""
+    measured = np.linspace(-0.4, 0.4, len(_MODULE.CONTROLLED_JOINTS))
+    command_pub = _Publisher()
+    yaw_rate_pub = _Publisher()
+    node = SimpleNamespace(
+        q_ctrl=measured,
+        q_des_latest=np.full_like(measured, 0.8),
+        q_des_filtered=None,
+        q_cbf_target=None,
+        _cbf_enabled=cbf_enabled,
+        _base_yaw_cbf=True,
+        _workspace_state=(np.zeros(2), True, 1),
+        cmd_pub=command_pub,
+        yaw_rate_pub=yaw_rate_pub,
+        active_pairs_pub=_Publisher(),
+        get_clock=lambda: SimpleNamespace(now=lambda: Time(seconds=12.0)),
+        _active_human_capsules=lambda: [],
+        _needs_pelvis_pose=lambda _humans, _workspace: True,
+        _lookup_pelvis_pose=lambda: None,
+    )
+    for name in (
+        '_publish_empty_active_pairs',
+        '_publish_disabled_command',
+        '_publish_localization_hold_command',
+    ):
+        setattr(node, name, MethodType(getattr(_MODULE.G1CBFNode, name), node))
+
+    _MODULE.G1CBFNode._tick(node)
+
+    assert len(command_pub.messages) == 1
+    assert [msg.data for msg in yaw_rate_pub.messages] == expected_yaw
+
+
+@pytest.mark.parametrize('value', [0.0, -0.2, math.nan, math.inf])
+def test_require_positive_rejects_zero_negative_and_non_finite(value):
+    # yaw_cmd_timeout_sec, max_yaw_rate and the QP weights go through it.
+    with pytest.raises(ValueError, match='yaw_cmd_timeout_sec'):
+        _MODULE.require_positive('yaw_cmd_timeout_sec', value)
+
+
+def test_require_positive_returns_the_value():
+    assert _MODULE.require_positive('yaw_cmd_timeout_sec', 0.2) == 0.2
+
+
+@pytest.mark.parametrize(
+    ('yaw_cmd', 'received_at', 'expected'),
+    [
+        (0.8, 6.95, 0.8),
+        (-0.4, 6.8, -0.4),
+        (3.0, 6.95, 1.0),
+        (-3.0, 7.0, -1.0),
+        (0.8, 6.75, 0.0),
+        (0.8, None, 0.0),
+        (0.8, 7.5, 0.0),
+        (math.nan, 6.95, 0.0),
+    ],
+    ids=[
+        'fresh', 'at-timeout', 'clamp-high', 'clamp-low', 'stale',
+        'never-received', 'clock-went-back', 'non-finite',
+    ],
+)
+def test_nominal_yaw_rate_is_the_fresh_clamped_command(
+        yaw_cmd, received_at, expected):
+    node = SimpleNamespace(
+        _yaw_cmd=yaw_cmd,
+        _yaw_cmd_time=None if received_at is None else Time(
+            seconds=received_at,
+        ),
+        _yaw_cmd_timeout_sec=0.2,
+        _max_yaw_rate=1.0,
+        get_clock=lambda: SimpleNamespace(now=lambda: Time(seconds=7.0)),
+    )
+
+    assert _MODULE.G1CBFNode._nominal_yaw_rate(node) == pytest.approx(expected)
+
+
+def test_cmd_vel_yaw_rate_is_stored_with_its_receipt_time():
+    node = SimpleNamespace(
+        _yaw_cmd=0.0,
+        _yaw_cmd_time=None,
+        get_clock=lambda: SimpleNamespace(now=lambda: Time(seconds=3.5)),
+    )
+    msg = Twist()
+    msg.linear.x = 0.9
+    msg.angular.z = -0.6
+
+    _MODULE.G1CBFNode._cmd_vel_cb(node, msg)
+
+    assert node._yaw_cmd == -0.6
+    assert node._yaw_cmd_time == Time(seconds=3.5)
+
+
+def _hand_scenario(side):
+    """Raised arms and an upright human capsule ahead of one hand.
+
+    side is +1 for the left hand and -1 for the right one; the two scenes
+    are mirror images.
+    """
+    jnp = _MODULE.jnp
+    z = np.array(_MODULE.CONTROLLED_JOINT_DEFAULTS)
+    z[_MODULE.CONTROLLED_JOINTS.index('left_shoulder_roll_joint')] = 0.6
+    z[_MODULE.CONTROLLED_JOINTS.index('right_shoulder_roll_joint')] = -0.6
+    q_legs = np.zeros(_MODULE.N_LEG_JOINTS)
+    human_capsules = np.zeros((_MODULE.N_HUMAN_CAPSULES, 7))
+    human_capsules[0] = [
+        0.25, side * 0.41, -0.32, 0.25, side * 0.41, 0.08, 0.08,
+    ]
+    hand = 'left_hand' if side > 0 else 'right_hand'
+    args = (
+        q_legs, human_capsules,
+        np.array([[jax_kinematics.BODY_INDEX[hand], 0]], dtype=np.int32),
+        np.array([True]),
+        jnp.zeros((1, 4), dtype=jnp.int32), jnp.zeros(1, dtype=bool),
+        np.zeros(3), np.array([0.0, 0.0, 0.0, 1.0]), np.zeros(2),
+        np.array(3.0), np.array(0.3), np.array(False),
+    )
+    return z, args
+
+
+def _weighted_joint_costs():
+    """Unit weights, except 25 on the left shoulder pitch and right elbow."""
+    joints = _MODULE.CONTROLLED_JOINTS
+    weights = np.ones(len(joints))
+    weights[joints.index('left_shoulder_pitch_joint')] = 25.0
+    weights[joints.index('right_elbow_joint')] = 25.0
+    return weights
+
+
+_ONE_SLOT_CONFIG_ARGS = dict(
+    external_margin_phi=0.05, external_pair_slots=1, solver_tol=1e-6,
+)
+
+
+@pytest.fixture(scope='module')
+def weighted_filter():
+    """The node's filter around a one-slot QP with the weighted joints."""
+    config = _MODULE.G1CollisionCBFConfig(
+        **_ONE_SLOT_CONFIG_ARGS,
+        cost_weights=_weighted_joint_costs(),
+        base_yaw_control=False,
+        max_yaw_rate=0.5,
+    )
+    cbf = _MODULE.CBF.from_config(config)
+    return cbf, _MODULE.make_safety_filter(cbf, 100)
+
+
+def test_heavier_joint_moves_less_in_the_weighted_qp(weighted_filter):
+    joints = _MODULE.CONTROLLED_JOINTS
+    left_shoulder = joints.index('left_shoulder_pitch_joint')
+    left_elbow = joints.index('left_elbow_joint')
+    right_shoulder = joints.index('right_shoulder_pitch_joint')
+    right_elbow = joints.index('right_elbow_joint')
+    # Shoulder pitch and elbow can both move a hand away from the human.
+    # The left arm pays 25 times more for its shoulder, the right arm for
+    # its elbow, so one compiled QP shows both cases on mirrored scenes.
+    weights = _weighted_joint_costs()
+    cbf, safety_filter = weighted_filter
+    z, left_args = _hand_scenario(1.0)
+    _z, right_args = _hand_scenario(-1.0)
+    no_motion = np.zeros(len(joints))
+
+    left = np.asarray(safety_filter(z, no_motion, *left_args))
+    right = np.asarray(safety_filter(z, no_motion, *right_args))
+
+    assert abs(left[left_elbow]) > 0.1
+    assert abs(right[right_shoulder]) > 0.1
+    assert abs(left[left_shoulder]) < 0.2 * abs(right[right_shoulder])
+    assert abs(right[right_elbow]) < 0.2 * abs(left[left_elbow])
+    # With one active constraint each joint moves in proportion to its
+    # sensitivity divided by its weight, so swapping the heavy joint changes
+    # the shoulder-to-elbow ratio by 25 * 25.
+    assert (
+        (left[left_shoulder] / left[left_elbow])
+        / (right[right_shoulder] / right[right_elbow])
+    ) == pytest.approx(1.0 / 625.0, rel=1e-2)
+
+    # A nominal velocity that does not satisfy the barrier: the solution is
+    # the weighted projection onto the human constraint.
+    nominal = np.full(len(joints), 0.05)
+    solution = np.asarray(safety_filter(z, nominal, *left_args))
+    _P, _q, _A, _b, G, h = cbf.qp_data(z, nominal, *left_args)
+    row = jax_kinematics.N_SELF_PAIRS
+    a = -np.asarray(G[row])
+    shortfall = -float(h[row]) - a @ nominal
+    assert shortfall > 0.0
+    expected = nominal + shortfall * (a / weights) / (a @ (a / weights))
+    assert solution == pytest.approx(expected, abs=1e-4)
+
+    # The row layout make_safety_filter relies on for the yaw limits, which
+    # _TinyCBF below copies: barriers, then u <= u_max, then -u <= -u_min.
+    limit_rows = np.vstack([np.eye(len(joints)), -np.eye(len(joints))])
+    np.testing.assert_array_equal(G[cbf.num_cbf:], limit_rows)
+    np.testing.assert_array_equal(
+        h[cbf.num_cbf:], np.concatenate([cbf.u_max, -np.asarray(cbf.u_min)]),
+    )
+
+
+class _TinyCBF:
+    """One barrier a . u >= required on a few controls, in cbfpy's QP layout.
+
+    Small enough to compile in a second or two, so the yaw limits of
+    make_safety_filter are solved for real against closed-form answers.
+    """
+
+    def __init__(self, barrier, weights, limit=1.5):
+        self.barrier = np.asarray(barrier, dtype=np.float64)
+        self.weights = np.asarray(weights, dtype=np.float64)
+        self.m = len(self.weights)
+        self.num_cbf = 1
+        self.limit = limit
+        self.solver_tol = 1e-8
+        self.constraint_relaxation_penalties = (1e4,) + (1e5,) * (2 * self.m)
+
+    def qp_data(self, z, u_des, required):
+        del z
+        jnp = _MODULE.jnp
+        eye = jnp.eye(self.m)
+        G = jnp.concatenate([-self.barrier[None], eye, -eye])
+        h = jnp.concatenate([
+            -jnp.atleast_1d(required), jnp.full(2 * self.m, self.limit),
+        ])
+        return (
+            2.0 * jnp.diag(self.weights), -2.0 * self.weights * u_des,
+            None, None, G, h,
+        )
+
+    def projection(self, nominal, required):
+        """Closed-form solution while no control limit is active."""
+        nominal = np.asarray(nominal, dtype=np.float64)
+        step = self.barrier / self.weights
+        shortfall = max(0.0, required - self.barrier @ nominal)
+        return nominal + shortfall * step / (self.barrier @ step)
+
+
+def test_yaw_limits_of_the_safety_filter_in_a_real_solve():
+    # Two joints and the yaw rate; a positive yaw rate helps the barrier.
+    with_yaw = _TinyCBF(barrier=[1.0, 0.5, 2.0], weights=[1.0, 4.0, 1.0])
+    joints = _TinyCBF(barrier=[1.0, 0.5], weights=[1.0, 4.0])
+    yaw_filter = _MODULE.make_safety_filter(with_yaw, 100, yaw_index=2)
+    joint_filter = _MODULE.make_safety_filter(joints, 100)
+    z = np.zeros(3)
+
+    def solve(yaw_nominal, yaw_limits, required=1.0):
+        return np.asarray(yaw_filter(
+            z, np.array([0.0, 0.0, yaw_nominal]), np.array(yaw_limits),
+            np.array(required),
+        ))
+
+    joints_only = np.asarray(joint_filter(z[:2], np.zeros(2), np.array(1.0)))
+    assert joints_only == pytest.approx(
+        joints.projection([0.0, 0.0], 1.0), abs=1e-5,
+    )
+
+    # Full authority and the config's limits: the base takes its share.
+    free = solve(0.0, [1.0, -1.5, 1.5])
+    assert free == pytest.approx(
+        with_yaw.projection([0.0, 0.0, 0.0], 1.0), abs=1e-5,
+    )
+    assert free[2] > 0.3
+    assert np.linalg.norm(free[:2]) < 0.5 * np.linalg.norm(joints_only)
+
+    # No authority (nothing applies the yaw rate, or a neutral stick in
+    # slow-only mode): the joints get the solution of the QP without the yaw
+    # control and the yaw rate stays nominal, whichever way it turns.
+    for yaw_nominal in (0.0, 0.3, -0.4):
+        unused = solve(yaw_nominal, [0.0, -1.5, 1.5])
+        assert unused[:2] == pytest.approx(joints_only, abs=1e-5)
+        assert unused[2] == pytest.approx(yaw_nominal, abs=1e-5)
+
+    # Slow-only bounds [min(0, nominal), max(0, nominal)]. A turn that hurts
+    # is slowed as far as the barrier asks for...
+    slowed = solve(-0.4, [1.0, -0.4, 0.0], required=-0.5)
+    assert slowed == pytest.approx(
+        with_yaw.projection([0.0, 0.0, -0.4], -0.5), abs=1e-5,
+    )
+    assert -0.4 < slowed[2] < -0.1
+    # ...down to a stop but never reversed; the joints then do the rest.
+    stopped = solve(-0.4, [1.0, -0.4, 0.0])
+    assert stopped[2] == pytest.approx(0.0, abs=1e-5)
+    assert stopped[:2] == pytest.approx(joints_only, abs=1e-5)
+    # A turn that helps is kept, not sped up.
+    kept = solve(0.2, [1.0, 0.0, 0.2])
+    assert kept[2] == pytest.approx(0.2, abs=1e-5)
+    assert kept[:2] == pytest.approx(
+        joints.projection([0.0, 0.0], 1.0 - 2.0 * 0.2), abs=1e-5,
+    )
+    # The bounds replace the config's limits and do not shift other rows.
+    capped = solve(0.0, [1.0, -0.1, 0.1])
+    assert capped[2] == pytest.approx(0.1, abs=1e-5)
+    assert capped[:2] == pytest.approx(
+        joints.projection([0.0, 0.0], 1.0 - 2.0 * 0.1), abs=1e-5,
+    )
+
+
+def test_weights_and_the_base_yaw_switch_change_only_the_qp_objective(
+        weighted_filter):
+    joint_count = len(_MODULE.CONTROLLED_JOINTS)
+    weighted_cbf, _filter = weighted_filter
+    # Built without any of the new arguments.
+    plain = _MODULE.CBF.from_config(
+        _MODULE.G1CollisionCBFConfig(**_ONE_SLOT_CONFIG_ARGS)
+    )
+    z, args = _hand_scenario(1.0)
+    u_des = np.linspace(-1.0, 1.0, joint_count)
+
+    qp = plain.qp_data(z, u_des, *args)
+    weighted_qp = weighted_cbf.qp_data(z, u_des, *args)
+
+    np.testing.assert_array_equal(qp[0], 2.0 * np.eye(joint_count))
+    np.testing.assert_array_equal(qp[1], -2.0 * u_des)
+    weights = _weighted_joint_costs()
+    np.testing.assert_array_equal(weighted_qp[0], 2.0 * np.diag(weights))
+    np.testing.assert_array_equal(weighted_qp[1], -2.0 * weights * u_des)
+    for got, expected in zip(weighted_qp[2:], qp[2:]):
+        np.testing.assert_array_equal(got, expected)

@@ -6,3 +6,4 @@
 .cache
 isaac/*
 references/**
+docker/.env

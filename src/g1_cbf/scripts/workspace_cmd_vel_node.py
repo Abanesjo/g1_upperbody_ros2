@@ -1,12 +1,37 @@
 #!/usr/bin/env python3
-"""Arbitrate joystick, workspace-path, and center-seeking commands."""
+"""Arbitrate joystick, human-mimic and centre-seeking velocity commands.
+
+Button 1 toggles mimic of the tracked human on /human/pose. That pose may
+arrive in any TF frame (its header.frame_id); it is transformed into the
+world frame, where the whole mimic reference lives:
+
+- Position: the human's and the robot's world positions at the toggle are
+  the two origins. The robot target is its origin plus the human's
+  displacement from theirs.
+- Heading: absolute. The robot target heading follows the human's current
+  world heading, whatever both headings were at the toggle, so the robot
+  turns to it right after the toggle.
+- mirror (parameter, default true): the robot is the human's image in a
+  vertical mirror fixed in the world at the toggle, perpendicular to the line
+  from the human to the robot. The displacement and the heading are reflected
+  in it: a human who faces the robot and steps to their right sees the robot
+  step to its left, and a left turn becomes a right turn. The heading the
+  robot turns to at the toggle therefore depends on the layout: toward the
+  human when they face the robot, parallel when side by side, but away from
+  the human when the robot stands behind them (it then walks away as they
+  walk forward). With mirror false the robot copies the world displacement
+  and heading as they are, which is the mode for following from behind.
+
+With mimic_upper_body the human's joint targets (/human/upper_body_targets)
+are forwarded to the upper-body CBF during mimic, left and right swapped when
+mirror is on. Button 0 toggles return-to-centre of the workspace.
+"""
 
 import math
 
 import numpy as np
 import rclpy
 from geometry_msgs.msg import PointStamped, PoseStamped, Twist
-from nav_msgs.msg import Path
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import (
@@ -15,9 +40,17 @@ from rclpy.qos import (
     QoSProfile,
     ReliabilityPolicy,
 )
-from sensor_msgs.msg import Joy
+from rclpy.time import Time
+from sensor_msgs.msg import JointState, Joy
 from std_msgs.msg import String
+from tf2_ros import TransformException
 
+from g1_cbf.joints import CONTROLLED_JOINT_DEFAULTS, CONTROLLED_JOINTS
+from g1_cbf.mimic import (
+    MIN_MIRROR_SEPARATION,
+    MimicFollower,
+    mirror_joint_targets,
+)
 from g1_cbf.tf_pose import (
     TfPoseLookup,
     normalize_frame,
@@ -27,24 +60,14 @@ from g1_cbf_msg.msg import WorkspaceState
 
 
 WORKSPACE_FRAME = 'workspace'
+WORLD_FRAME = 'world'
 PELVIS_FRAME = 'pelvis'
 BUTTON_CENTER = 0
-BUTTON_PATH = 1
+BUTTON_MIMIC = 1
 
 AUTHORITY_JOYSTICK = 'joystick'
-AUTHORITY_PATH = 'path'
+AUTHORITY_MIMIC = 'mimic'
 AUTHORITY_CENTER = 'center'
-
-ROUTE_POINTS = (
-    (0.0, 0.0),
-    (1.0, 0.0),
-    (1.0, 2.5),
-    (-1.0, 2.5),
-    (-1.0, -2.5),
-    (1.0, -2.5),
-    (1.0, 0.0),
-    (0.0, 0.0),
-)
 
 SENSOR_QOS = QoSProfile(
     reliability=ReliabilityPolicy.BEST_EFFORT,
@@ -79,6 +102,14 @@ def yaw_from_quat(quat):
     return math.atan2(siny_cosp, cosy_cosp)
 
 
+def quat_rotate(quat, vector):
+    """Rotate a 3D vector by a unit quaternion (x, y, z, w)."""
+    axis = np.asarray(quat[:3], dtype=np.float64)
+    vector = np.asarray(vector, dtype=np.float64)
+    cross = np.cross(axis, vector)
+    return vector + 2.0 * (quat[3] * cross + np.cross(axis, cross))
+
+
 def workspace_to_body(vector, yaw):
     cos_yaw = math.cos(yaw)
     sin_yaw = math.sin(yaw)
@@ -99,99 +130,6 @@ def limit_planar_velocity(velocity, max_reverse_x, max_linear_x, max_linear_y):
     return np.asarray(velocity, dtype=np.float64) * scale
 
 
-def interpolate_path(linear_resolution=0.05):
-    samples = [ROUTE_POINTS[0]]
-    for previous, current in zip(ROUTE_POINTS[:-1], ROUTE_POINTS[1:]):
-        start_xy = np.array(previous, dtype=np.float64)
-        end_xy = np.array(current, dtype=np.float64)
-        distance = float(np.linalg.norm(end_xy - start_xy))
-        count = max(1, int(math.ceil(distance / linear_resolution)))
-        for index in range(1, count + 1):
-            ratio = index / count
-            xy = start_xy + ratio * (end_xy - start_xy)
-            samples.append((float(xy[0]), float(xy[1])))
-    return samples
-
-
-class RectangleFollower:
-    """Follow a target that moves along the route at a fixed rate."""
-
-    def __init__(self, speed=0.25, tracking_radius=0.1,
-                 heading_kp=1.5, max_yaw_rate=1.0):
-        self.speed = speed
-        self.tracking_radius = tracking_radius
-        self.heading_kp = heading_kp
-        self.max_yaw_rate = max_yaw_rate
-        self._points = np.asarray(ROUTE_POINTS, dtype=np.float64)
-        self._segments = self._points[1:] - self._points[:-1]
-        self._segment_lengths = np.linalg.norm(self._segments, axis=1)
-        self._cumulative_lengths = np.concatenate((
-            np.zeros(1, dtype=np.float64),
-            np.cumsum(self._segment_lengths),
-        ))
-        self.total_length = float(self._cumulative_lengths[-1])
-        self.reset()
-
-    def reset(self):
-        self.target_distance = 0.0
-        self.finished = False
-
-    @property
-    def target(self):
-        target, _ = self._target_and_tangent(self.target_distance)
-        return target
-
-    def command(self, position, yaw, elapsed_sec=0.0):
-        position = np.asarray(position, dtype=np.float64)
-        zero = np.zeros(2, dtype=np.float64)
-        if self.finished:
-            return zero, 0.0
-
-        if not math.isfinite(elapsed_sec) or elapsed_sec < 0.0:
-            raise ValueError('elapsed_sec must be finite and non-negative')
-        self.target_distance = min(
-            self.total_length,
-            self.target_distance + self.speed * elapsed_sec,
-        )
-        target, tangent = self._target_and_tangent(self.target_distance)
-        delta = target - position
-        distance = float(np.linalg.norm(delta))
-
-        at_final_target = self.target_distance >= self.total_length
-        if at_final_target and distance <= self.tracking_radius:
-            self.finished = True
-            return zero, 0.0
-
-        follow_tangent = (
-            not at_final_target and distance <= self.tracking_radius
-        )
-        direction = tangent if follow_tangent else delta / distance
-        velocity = self.speed * direction
-        desired_yaw = math.atan2(direction[1], direction[0])
-        yaw_error = wrap_angle(desired_yaw - yaw)
-        yaw_rate = float(np.clip(
-            self.heading_kp * yaw_error,
-            -self.max_yaw_rate,
-            self.max_yaw_rate,
-        ))
-        return velocity, yaw_rate
-
-    def _target_and_tangent(self, distance):
-        if distance >= self.total_length:
-            index = len(self._segments) - 1
-            return self._points[-1].copy(), (
-                self._segments[index] / self._segment_lengths[index]
-            )
-        index = int(np.searchsorted(
-            self._cumulative_lengths[1:],
-            distance,
-            side='right',
-        ))
-        along = distance - self._cumulative_lengths[index]
-        tangent = self._segments[index] / self._segment_lengths[index]
-        return self._points[index] + along * tangent, tangent
-
-
 class WorkspaceCmdVelNode(Node):
     def __init__(self):
         super().__init__('workspace_cmd_vel_node')
@@ -199,10 +137,21 @@ class WorkspaceCmdVelNode(Node):
         self.declare_parameter('rate_hz', 50.0)
         self.declare_parameter('workspace_frame', WORKSPACE_FRAME)
         self.declare_parameter('pelvis_frame', PELVIS_FRAME)
-        self.declare_parameter('path_speed', 0.25)
-        self.declare_parameter('tracking_radius', 0.1)
-        self.declare_parameter('path_resolution', 0.05)
-        self.declare_parameter('path_heading_kp', 1.5)
+        self.declare_parameter('world_frame', WORLD_FRAME)
+        self.declare_parameter('mimic_position_gain', 1.0)
+        self.declare_parameter('mimic_kp_linear', 1.5)
+        self.declare_parameter('mimic_kd_linear', 0.05)
+        self.declare_parameter('mimic_kp_yaw', 1.5)
+        self.declare_parameter('mimic_kd_yaw', 0.05)
+        self.declare_parameter('mimic_position_deadzone', 0.05)
+        self.declare_parameter('mimic_yaw_deadzone_deg', 5.0)
+        self.declare_parameter('mimic_max_jump', 0.5)
+        self.declare_parameter('mimic_jump_window_sec', 0.25)
+        self.declare_parameter('mimic_max_lead', 1.0)
+        self.declare_parameter('mirror', True)
+        self.declare_parameter('human_pose_timeout_sec', 0.5)
+        self.declare_parameter('mimic_upper_body', False)
+        self.declare_parameter('mimic_neutral_publish_sec', 0.5)
         self.declare_parameter('center_kp_linear', 0.5)
         self.declare_parameter('center_kd_linear', 0.05)
         self.declare_parameter('center_kp_yaw', 1.0)
@@ -230,11 +179,22 @@ class WorkspaceCmdVelNode(Node):
             self._pelvis_frame,
             resolve_lookup_timeout_sec(self),
         )
-        self._follower = RectangleFollower(
-            speed=self._path_speed,
-            tracking_radius=self._tracking_radius,
-            heading_kp=self._path_heading_kp,
-            max_yaw_rate=self._max_angular_z,
+        # The mimic reference lives in the world frame, so a workspace
+        # re-capture cannot move it. The shared buffer also transforms
+        # /human/pose into that frame.
+        self._world_pose_lookup = TfPoseLookup(
+            self,
+            self._world_frame,
+            self._pelvis_frame,
+            resolve_lookup_timeout_sec(self),
+            buffer=self._pose_lookup.buffer,
+        )
+        self._mimic = MimicFollower(
+            gain=self._mimic_position_gain,
+            max_jump=self._mimic_max_jump,
+            jump_window=self._mimic_jump_window_sec,
+            max_lead=self._mimic_max_lead,
+            mirror=self._mirror,
         )
 
         self._authority = AUTHORITY_JOYSTICK
@@ -243,7 +203,7 @@ class WorkspaceCmdVelNode(Node):
         )
         self._buttons_armed = not self._orchestrator_required
         self._last_center_button = False
-        self._last_path_button = False
+        self._last_mimic_button = False
         self._latest_joy_cmd = Twist()
         self._last_joy_cmd_time = None
         self._workspace_enabled = False
@@ -251,15 +211,25 @@ class WorkspaceCmdVelNode(Node):
         self._workspace_generation = None
         self._capture_pause = False
         self._await_tf_stamp_ns = None
-        self._last_path_tick_time = None
         self._last_center_xy = None
         self._last_center_yaw = None
         self._last_center_time = None
+        # The latest /human/pose as received, in its own frame; it is
+        # transformed into the world frame when it is used.
+        self._human_position = None
+        self._human_quat = None
+        self._human_frame = ''
+        self._human_pose_time = None
+        self._human_pose_stamp = None
+        self._mimic_reanchor_due = False
+        self._last_mimic_xy = None
+        self._last_mimic_yaw = None
+        self._last_mimic_time = None
+        self._neutral_ticks_left = 0
+        self._neutral_joint_names = []
+        self._neutral_positions = []
 
         self._cmd_pub = self.create_publisher(Twist, '/cmd_vel', SENSOR_QOS)
-        self._path_pub = self.create_publisher(
-            Path, '/workspace_path', STATE_QOS
-        )
         self._planar_reference_pub = self.create_publisher(
             PointStamped,
             '/cbf/planar_reference_point',
@@ -281,12 +251,32 @@ class WorkspaceCmdVelNode(Node):
             self._workspace_state_cb,
             STATE_QOS,
         )
+        self.create_subscription(
+            PoseStamped, '/human/pose', self._human_pose_cb, SENSOR_QOS
+        )
+        self._upper_body_pub = None
+        if self._mimic_upper_body:
+            self._neutral_joint_names = list(CONTROLLED_JOINTS)
+            self._neutral_positions = [
+                float(value) for value in CONTROLLED_JOINT_DEFAULTS
+            ]
+            self._upper_body_pub = self.create_publisher(
+                JointState, '/upper_body_targets_unsafe', SENSOR_QOS
+            )
+            self.create_subscription(
+                JointState,
+                '/human/upper_body_targets',
+                self._human_targets_cb,
+                SENSOR_QOS,
+            )
         self.create_timer(1.0 / self._rate_hz, self._tick)
 
-        self._publish_path()
         self.get_logger().info(
             'Workspace velocity authority ready: joystick default, '
-            'buttons[1]=path toggle, buttons[0]=center toggle'
+            'buttons[1]=mimic toggle '
+            f'({"base and upper body" if self._mimic_upper_body else "base"}'
+            f', {"mirrored" if self._mirror else "not mirrored"})'
+            ', buttons[0]=center toggle'
         )
 
     def _read_params(self):
@@ -299,10 +289,29 @@ class WorkspaceCmdVelNode(Node):
         self._pelvis_frame = normalize_frame(
             value('pelvis_frame'), PELVIS_FRAME
         )
-        self._path_speed = float(value('path_speed'))
-        self._tracking_radius = float(value('tracking_radius'))
-        self._path_resolution = float(value('path_resolution'))
-        self._path_heading_kp = float(value('path_heading_kp'))
+        self._world_frame = normalize_frame(
+            value('world_frame'), WORLD_FRAME
+        )
+        self._mimic_position_gain = float(value('mimic_position_gain'))
+        self._mimic_kp_linear = float(value('mimic_kp_linear'))
+        self._mimic_kd_linear = float(value('mimic_kd_linear'))
+        self._mimic_kp_yaw = float(value('mimic_kp_yaw'))
+        self._mimic_kd_yaw = float(value('mimic_kd_yaw'))
+        self._mimic_position_deadzone = float(
+            value('mimic_position_deadzone')
+        )
+        self._mimic_yaw_deadzone = math.radians(
+            float(value('mimic_yaw_deadzone_deg'))
+        )
+        self._mimic_max_jump = float(value('mimic_max_jump'))
+        self._mimic_jump_window_sec = float(value('mimic_jump_window_sec'))
+        self._mimic_max_lead = float(value('mimic_max_lead'))
+        self._mirror = bool(value('mirror'))
+        self._human_pose_timeout_sec = float(value('human_pose_timeout_sec'))
+        self._mimic_upper_body = bool(value('mimic_upper_body'))
+        self._mimic_neutral_publish_sec = float(
+            value('mimic_neutral_publish_sec')
+        )
         self._center_kp_linear = float(value('center_kp_linear'))
         self._center_kd_linear = float(value('center_kd_linear'))
         self._center_kp_yaw = float(value('center_kp_yaw'))
@@ -328,10 +337,10 @@ class WorkspaceCmdVelNode(Node):
     def _validate_params(self):
         positive = {
             'rate_hz': self._rate_hz,
-            'path_speed': self._path_speed,
-            'tracking_radius': self._tracking_radius,
-            'path_resolution': self._path_resolution,
-            'path_heading_kp': self._path_heading_kp,
+            'mimic_position_gain': self._mimic_position_gain,
+            'mimic_max_jump': self._mimic_max_jump,
+            'mimic_max_lead': self._mimic_max_lead,
+            'human_pose_timeout_sec': self._human_pose_timeout_sec,
             'max_linear_x': self._max_linear_x,
             'max_reverse_x': self._max_reverse_x,
             'max_linear_y': self._max_linear_y,
@@ -341,8 +350,16 @@ class WorkspaceCmdVelNode(Node):
             if value <= 0.0:
                 raise ValueError(f'{name} must be positive')
         nonnegative = {
+            'mimic_jump_window_sec': self._mimic_jump_window_sec,
             'joy_cmd_timeout_sec': self._joy_cmd_timeout_sec,
             'tf_stale_timeout_sec': self._tf_stale_timeout_sec,
+            'mimic_kp_linear': self._mimic_kp_linear,
+            'mimic_kd_linear': self._mimic_kd_linear,
+            'mimic_kp_yaw': self._mimic_kp_yaw,
+            'mimic_kd_yaw': self._mimic_kd_yaw,
+            'mimic_position_deadzone': self._mimic_position_deadzone,
+            'mimic_yaw_deadzone_deg': self._mimic_yaw_deadzone,
+            'mimic_neutral_publish_sec': self._mimic_neutral_publish_sec,
         }
         for name, value in nonnegative.items():
             if value < 0.0:
@@ -352,19 +369,81 @@ class WorkspaceCmdVelNode(Node):
         self._latest_joy_cmd = msg
         self._last_joy_cmd_time = self.get_clock().now()
 
+    def _human_pose_cb(self, msg):
+        position = msg.pose.position
+        orientation = msg.pose.orientation
+        quat = np.array([
+            orientation.x, orientation.y, orientation.z, orientation.w,
+        ], dtype=np.float64)
+        point = np.array(
+            [position.x, position.y, position.z], dtype=np.float64
+        )
+        norm = float(np.linalg.norm(quat))
+        if not (
+            np.all(np.isfinite(point))
+            and math.isfinite(norm)
+            and norm > 1e-6
+        ):
+            return
+        # The producer repeats its last pose for a while after it loses the
+        # human, with the stamp of the skeleton it came from. Only a new
+        # stamp is new data.
+        stamp = (int(msg.header.stamp.sec), int(msg.header.stamp.nanosec))
+        if stamp == self._human_pose_stamp:
+            return
+        self._human_pose_stamp = stamp
+        self._human_position = point
+        self._human_quat = quat / norm
+        self._human_frame = normalize_frame(msg.header.frame_id)
+        # Receipt time, not the header stamp: the producer runs on another
+        # machine's clock.
+        self._human_pose_time = self.get_clock().now()
+
+    def _human_targets_cb(self, msg):
+        if self._authority != AUTHORITY_MIMIC:
+            return
+        if len(msg.position) == 0 or not np.all(np.isfinite(msg.position)):
+            return
+        if not self._mirror:
+            self._upper_body_pub.publish(msg)
+            return
+        try:
+            positions = mirror_joint_targets(msg.name, msg.position)
+        except ValueError as exc:
+            self.get_logger().warn(
+                f'Mimic upper-body targets not forwarded: {exc}',
+                throttle_duration_sec=2.0,
+            )
+            return
+        mirrored = JointState()
+        mirrored.header = msg.header
+        mirrored.name = list(msg.name)
+        mirrored.position = positions
+        self._upper_body_pub.publish(mirrored)
+
     def _joy_cb(self, msg):
         center_pressed = self._button_pressed(msg, BUTTON_CENTER)
-        path_pressed = self._button_pressed(msg, BUTTON_PATH)
+        mimic_pressed = self._button_pressed(msg, BUTTON_MIMIC)
         center_event = center_pressed and not self._last_center_button
-        path_event = path_pressed and not self._last_path_button
+        mimic_event = mimic_pressed and not self._last_mimic_button
         self._last_center_button = center_pressed
-        self._last_path_button = path_pressed
+        self._last_mimic_button = mimic_pressed
 
         if not self._control_available():
             return
         if not self._buttons_armed:
-            if not center_pressed and not path_pressed:
+            if not center_pressed and not mimic_pressed:
                 self._buttons_armed = True
+            return
+
+        if mimic_event:
+            if self._authority == AUTHORITY_MIMIC:
+                self._set_authority(AUTHORITY_JOYSTICK)
+                return
+            if self._capture_mimic():
+                self._set_authority(AUTHORITY_MIMIC)
+                return
+        if self._authority == AUTHORITY_MIMIC:
             return
 
         center_eligible = (
@@ -375,19 +454,44 @@ class WorkspaceCmdVelNode(Node):
         if center_event:
             if self._authority == AUTHORITY_CENTER:
                 self._set_authority(AUTHORITY_JOYSTICK)
-                return
-            if center_eligible:
-                self._follower.reset()
+            elif center_eligible:
                 self._set_authority(AUTHORITY_CENTER)
-                return
 
-        if self._authority == AUTHORITY_CENTER:
-            return
-        if path_event:
-            if self._authority == AUTHORITY_PATH:
-                self._set_authority(AUTHORITY_JOYSTICK)
-            else:
-                self._set_authority(AUTHORITY_PATH)
+    def _capture_mimic(self):
+        human, reason = self._human_pose_in_world()
+        if human is None:
+            self.get_logger().warn(f'Mimic rejected: {reason}')
+            return False
+        pose, reason = self._lookup_world_pose()
+        if pose is None:
+            self.get_logger().warn(f'Mimic rejected: {reason}')
+            return False
+        # The positions become the two origins. The heading is not captured:
+        # the target heading is the human's current one in the world frame.
+        if not self._mimic.capture(
+            human[0], pose.position[:2], time_sec=self._now_sec()
+        ):
+            self.get_logger().warn(
+                'Mimic rejected: the human and the robot are less than '
+                f'{MIN_MIRROR_SEPARATION} m apart, so there is no mirror '
+                'plane between them (mirror is on)'
+            )
+            return False
+        self._mimic_reanchor_due = False
+        if not self._planar_cbf_on():
+            self.get_logger().warn(
+                'Mimic on without the workspace CBF: the base velocity is '
+                'not filtered against humans'
+            )
+        return True
+
+    def _planar_cbf_on(self):
+        # cmd_vel_cbf_node passes the velocity through until the workspace
+        # is enabled, its human barriers included.
+        return self._workspace_cbf_available and self._workspace_enabled
+
+    def _now_sec(self):
+        return self.get_clock().now().nanoseconds * 1e-9
 
     def _orchestrator_state_cb(self, msg):
         new_state = str(msg.data)
@@ -408,31 +512,39 @@ class WorkspaceCmdVelNode(Node):
         self._capture_pending = bool(msg.capture_pending)
 
         if generation_changed:
-            self._follower.reset()
-            self._pause_path_progress()
             self._reset_center_history()
             self._await_tf_stamp_ns = (
                 int(msg.header.stamp.sec) * 1_000_000_000
                 + int(msg.header.stamp.nanosec)
             )
-            self._publish_path()
 
         self._capture_pause = self._capture_pending
-        if self._capture_pause:
-            self._pause_path_progress()
-        if (
-            not self._capture_pending
-            and not self._workspace_enabled
-            and self._authority == AUTHORITY_CENTER
-        ):
+        if self._capture_pending or self._workspace_enabled:
+            return
+        if self._authority == AUTHORITY_CENTER:
             self._set_authority(AUTHORITY_JOYSTICK)
+        elif self._authority == AUTHORITY_MIMIC:
+            self.get_logger().warn(
+                'Workspace CBF off during mimic: the base velocity is not '
+                'filtered against humans',
+                throttle_duration_sec=5.0,
+            )
 
     def _set_authority(self, authority):
         if authority == self._authority:
             return
+        leaving_mimic = self._authority == AUTHORITY_MIMIC
         self._authority = authority
-        self._pause_path_progress()
         self._reset_center_history()
+        self._reset_mimic_history()
+        if leaving_mimic:
+            self._mimic.reset()
+            if self._mimic_upper_body:
+                self._neutral_ticks_left = math.ceil(
+                    self._mimic_neutral_publish_sec * self._rate_hz
+                )
+        elif authority == AUTHORITY_MIMIC:
+            self._neutral_ticks_left = 0
         self.get_logger().info(f'cmd_vel authority: {authority}')
 
     def _control_available(self):
@@ -442,20 +554,22 @@ class WorkspaceCmdVelNode(Node):
         )
 
     def _tick(self):
+        self._publish_neutral_upper_body()
         cmd = Twist()
         if not self._control_available():
-            self._pause_path_progress()
             self._cmd_pub.publish(cmd)
             return
 
         if self._authority == AUTHORITY_JOYSTICK:
-            self._pause_path_progress()
             cmd = self._fresh_joy_command()
             self._cmd_pub.publish(cmd)
             return
 
+        if self._authority == AUTHORITY_MIMIC:
+            self._cmd_pub.publish(self._mimic_command())
+            return
+
         if self._capture_pause:
-            self._pause_path_progress()
             self._cmd_pub.publish(cmd)
             return
 
@@ -465,32 +579,12 @@ class WorkspaceCmdVelNode(Node):
                 f'Autonomous cmd_vel paused: {reason}',
                 throttle_duration_sec=2.0,
             )
-            self._pause_path_progress()
             self._cmd_pub.publish(cmd)
             return
 
-        position = pose.position[:2]
-        yaw = yaw_from_quat(pose.quat)
-        if self._authority == AUTHORITY_PATH:
-            velocity_ws, yaw_rate = self._follower.command(
-                position,
-                yaw,
-                self._path_elapsed_sec(),
-            )
-            self._publish_planar_reference(self._follower.target)
-            velocity_body = workspace_to_body(velocity_ws, yaw)
-            cmd.linear.x = float(np.clip(
-                velocity_body[0], -self._max_reverse_x, self._max_linear_x
-            ))
-            cmd.linear.y = float(np.clip(
-                velocity_body[1], -self._max_linear_y, self._max_linear_y
-            ))
-            cmd.angular.z = float(np.clip(
-                yaw_rate, -self._max_angular_z, self._max_angular_z
-            ))
-        else:
-            self._pause_path_progress()
-            cmd = self._center_command(position, yaw)
+        cmd = self._center_command(
+            pose.position[:2], yaw_from_quat(pose.quat)
+        )
         self._cmd_pub.publish(cmd)
 
     def _fresh_joy_command(self):
@@ -503,21 +597,91 @@ class WorkspaceCmdVelNode(Node):
             return Twist()
         return self._copy_twist(self._latest_joy_cmd)
 
-    def _lookup_pose(self):
-        pose, reason = self._pose_lookup.lookup()
+    def _human_pose_in_world(self):
+        """The fresh human pose as ((xy, yaw), '') in the world frame.
+
+        Returns (None, reason) when there is no fresh pose or it cannot be
+        brought into the world frame.
+        """
+        if self._human_pose_time is None:
+            return None, 'no fresh /human/pose'
+        age = (
+            self.get_clock().now() - self._human_pose_time
+        ).nanoseconds * 1e-9
+        # A negative age means the node clock went back (simulation restart).
+        if age < 0.0 or age > self._human_pose_timeout_sec:
+            return None, 'no fresh /human/pose'
+
+        position = self._human_position
+        # The heading is the direction the pose's x axis points in.
+        heading = quat_rotate(self._human_quat, [1.0, 0.0, 0.0])
+        frame = self._human_frame
+        if frame and frame != self._world_frame:
+            # Looked up now rather than on receipt, with the latest transform
+            # and without waiting: on hardware this is the static
+            # world -> fusion_world.
+            try:
+                transform = self._pose_lookup.buffer.lookup_transform(
+                    self._world_frame, frame, Time()
+                ).transform
+            except TransformException as exc:
+                return None, (
+                    f'no TF {self._world_frame} -> {frame} for /human/pose: '
+                    f'{exc}'
+                )
+            translation = np.array([
+                transform.translation.x,
+                transform.translation.y,
+                transform.translation.z,
+            ], dtype=np.float64)
+            rotation = np.array([
+                transform.rotation.x,
+                transform.rotation.y,
+                transform.rotation.z,
+                transform.rotation.w,
+            ], dtype=np.float64)
+            norm = float(np.linalg.norm(rotation))
+            if not (
+                np.all(np.isfinite(translation))
+                and math.isfinite(norm)
+                and norm > 1e-6
+            ):
+                return None, (
+                    f'TF {self._world_frame} -> {frame} for /human/pose is '
+                    'non-finite'
+                )
+            rotation = rotation / norm
+            position = translation + quat_rotate(rotation, position)
+            heading = quat_rotate(rotation, heading)
+        # Only the horizontal part counts, so a human frame that is tilted
+        # against the world still gives a heading.
+        if math.hypot(heading[0], heading[1]) < 1e-6:
+            return None, '/human/pose heading is vertical in the world frame'
+        return (
+            position[:2].copy(),
+            math.atan2(heading[1], heading[0]),
+        ), ''
+
+    def _fresh_tf_pose(self, lookup):
+        pose, reason = lookup.lookup()
         if pose is None:
-            return None, (
-                f'TF {self._pose_lookup.describe()} unavailable: {reason}'
-            )
+            return None, f'TF {lookup.describe()} unavailable: {reason}'
         values = np.concatenate([pose.position, pose.quat])
         if not np.all(np.isfinite(values)):
-            return None, f'TF {self._pose_lookup.describe()} is non-finite'
+            return None, f'TF {lookup.describe()} is non-finite'
         if self._tf_stale_timeout_sec > 0.0:
-            age = self._pose_lookup.age_sec(pose)
+            age = lookup.age_sec(pose)
             if age is not None and age > self._tf_stale_timeout_sec:
-                return None, (
-                    f'TF {self._pose_lookup.describe()} stale by {age:.3f}s'
-                )
+                return None, f'TF {lookup.describe()} stale by {age:.3f}s'
+        return pose, ''
+
+    def _lookup_world_pose(self):
+        return self._fresh_tf_pose(self._world_pose_lookup)
+
+    def _lookup_pose(self):
+        pose, reason = self._fresh_tf_pose(self._pose_lookup)
+        if pose is None:
+            return None, reason
         if self._await_tf_stamp_ns is not None:
             if (
                 pose.stamp.nanoseconds != 0
@@ -526,6 +690,89 @@ class WorkspaceCmdVelNode(Node):
                 return None, 'waiting for TF from the latest workspace capture'
             self._await_tf_stamp_ns = None
         return pose, ''
+
+    def _mimic_command(self):
+        cmd = Twist()
+        human, human_reason = self._human_pose_in_world()
+        pose, reason = self._lookup_world_pose()
+        if human is None or pose is None:
+            self.get_logger().warn(
+                'Mimic paused: '
+                + (human_reason if human is None else reason),
+                throttle_duration_sec=2.0,
+            )
+            # The human or the robot may have moved while unobserved, so the
+            # displacement since the capture is no longer something to catch
+            # up on. The heading target needs no such reset: it is absolute.
+            self._mimic_reanchor_due = True
+            self._reset_mimic_history()
+            return cmd
+
+        human_xy, human_yaw = human
+        position = pose.position[:2]
+        yaw = yaw_from_quat(pose.quat)
+        now = self.get_clock().now()
+        # Evaluated on every tick, so the jump check sees every sample.
+        jumped = self._mimic.jumped(human_xy, now.nanoseconds * 1e-9)
+        if self._mimic_reanchor_due or jumped:
+            # Positions only: the mirror plane stays as captured and the
+            # heading target keeps following the human's world heading.
+            self._mimic.reanchor(human_xy, position)
+            self._mimic_reanchor_due = False
+            self.get_logger().info(
+                'Mimic re-anchored to the current human and robot positions',
+                throttle_duration_sec=1.0,
+            )
+        elif self._mimic.limit_lead(human_xy, position):
+            self.get_logger().info(
+                'Mimic target is too far ahead of the robot: lead capped',
+                throttle_duration_sec=2.0,
+            )
+        target_xy, target_yaw = self._mimic.target(human_xy, human_yaw)
+        self._publish_planar_reference(target_xy)
+
+        velocity_world = np.zeros(2, dtype=np.float64)
+        yaw_rate_measured = 0.0
+        if self._last_mimic_time is not None:
+            dt = (now - self._last_mimic_time).nanoseconds * 1e-9
+            if dt > 1e-6:
+                velocity_world = (position - self._last_mimic_xy) / dt
+                yaw_rate_measured = wrap_angle(
+                    yaw - self._last_mimic_yaw
+                ) / dt
+        self._last_mimic_xy = position.copy()
+        self._last_mimic_yaw = yaw
+        self._last_mimic_time = now
+
+        position_error = target_xy - position
+        desired_world = np.zeros(2, dtype=np.float64)
+        if np.linalg.norm(position_error) > self._mimic_position_deadzone:
+            desired_world = (
+                self._mimic_kp_linear * position_error
+                - self._mimic_kd_linear * velocity_world
+            )
+        desired_body = limit_planar_velocity(
+            workspace_to_body(desired_world, yaw),
+            self._max_reverse_x,
+            self._max_linear_x,
+            self._max_linear_y,
+        )
+        # Not simply wrapped: near +-180 degrees the follower keeps the turn
+        # direction it had, so noise cannot reverse it on every tick.
+        yaw_error = self._mimic.yaw_error(target_yaw, yaw)
+        desired_yaw_rate = 0.0
+        if abs(yaw_error) > self._mimic_yaw_deadzone:
+            desired_yaw_rate = (
+                self._mimic_kp_yaw * yaw_error
+                - self._mimic_kd_yaw * yaw_rate_measured
+            )
+
+        cmd.linear.x = float(desired_body[0])
+        cmd.linear.y = float(desired_body[1])
+        cmd.angular.z = float(np.clip(
+            desired_yaw_rate, -self._max_angular_z, self._max_angular_z
+        ))
+        return cmd
 
     def _center_command(self, position, yaw):
         now = self.get_clock().now()
@@ -609,44 +856,30 @@ class WorkspaceCmdVelNode(Node):
         self._last_center_yaw = None
         self._last_center_time = None
 
-    def _pause_path_progress(self):
-        self._last_path_tick_time = None
+    def _reset_mimic_history(self):
+        self._last_mimic_xy = None
+        self._last_mimic_yaw = None
+        self._last_mimic_time = None
 
-    def _path_elapsed_sec(self):
-        now = self.get_clock().now()
-        elapsed_sec = 0.0
-        if self._last_path_tick_time is not None:
-            elapsed_sec = max(
-                0.0,
-                (now - self._last_path_tick_time).nanoseconds * 1e-9,
-            )
-        self._last_path_tick_time = now
-        return elapsed_sec
+    def _publish_neutral_upper_body(self):
+        """After mimic ends, hand the upper body back at the default pose."""
+        if self._neutral_ticks_left <= 0:
+            return
+        self._neutral_ticks_left -= 1
+        msg = JointState()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.name = list(self._neutral_joint_names)
+        msg.position = list(self._neutral_positions)
+        self._upper_body_pub.publish(msg)
 
     def _publish_planar_reference(self, target):
         msg = PointStamped()
         msg.header.stamp = self.get_clock().now().to_msg()
-        msg.header.frame_id = self._workspace_frame
+        msg.header.frame_id = self._world_frame
         msg.point.x = float(target[0])
         msg.point.y = float(target[1])
         msg.point.z = 0.0
         self._planar_reference_pub.publish(msg)
-
-    def _publish_path(self):
-        stamp = self.get_clock().now().to_msg()
-        msg = Path()
-        msg.header.stamp = stamp
-        msg.header.frame_id = self._workspace_frame
-        samples = interpolate_path(self._path_resolution)
-        for x, y in samples:
-            pose = PoseStamped()
-            pose.header.stamp = stamp
-            pose.header.frame_id = self._workspace_frame
-            pose.pose.position.x = x
-            pose.pose.position.y = y
-            pose.pose.orientation.w = 1.0
-            msg.poses.append(pose)
-        self._path_pub.publish(msg)
 
     @staticmethod
     def _copy_twist(source):

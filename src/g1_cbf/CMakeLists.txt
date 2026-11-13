@@ -60,8 +60,11 @@ if(BUILD_TESTING)
   ament_add_pytest_test(test_human_capsules
     test/test_human_capsules.py
   )
+  # These two compile real QPs (about 10 s each), which takes them past half
+  # of the 60 s default.
   ament_add_pytest_test(test_cbf_barriers
     test/test_cbf_barriers.py
+    TIMEOUT 180
   )
   ament_add_pytest_test(test_active_pairs
     test/test_active_pairs.py
@@ -74,6 +77,7 @@ if(BUILD_TESTING)
   )
   ament_add_pytest_test(test_upper_cbf_runtime_gate
     test/test_upper_cbf_runtime_gate.py
+    TIMEOUT 180
   )
   ament_add_pytest_test(test_workspace_manager
     test/test_workspace_manager.py
@@ -83,6 +87,9 @@ if(BUILD_TESTING)
   )
   ament_add_pytest_test(test_workspace_cmd_vel
     test/test_workspace_cmd_vel.py
+  )
+  ament_add_pytest_test(test_mimic
+    test/test_mimic.py
   )
 endif()
 

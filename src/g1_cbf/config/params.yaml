@@ -2,7 +2,7 @@ g1_cbf_node:
   ros__parameters:
     dt: 0.01
     internal_margin_phi: 0.08  # [m], minimum clearance margin for self-collision
-    external_margin_phi: 0.5  # [m], minimum clearance margin for human-robot collision
+    external_margin_phi: 0.2  # [m], minimum clearance margin for human-robot collision
     internal_gamma: 3.0        # CBF gain for self-collision
     external_gamma: 1.0        # CBF gain for human-robot collision
     K: 10.0           # proportional speed gain
@@ -43,6 +43,38 @@ g1_cbf_node:
     human_timeout_sec: 0.5
     tf_lookup_timeout_sec: 0.0
     tf_stale_timeout_sec: 0.5
+    # QP cost per control: a larger weight makes that joint deviate less from
+    # its nominal velocity. Keep them within about 0.01-100 so the 1e4
+    # constraint-relaxation penalty still dominates.
+    qp_weights:
+      waist_yaw_joint: 1.0
+      waist_roll_joint: 1.0
+      waist_pitch_joint: 1.0
+      left_shoulder_pitch_joint: 1.0
+      left_shoulder_roll_joint: 1.0
+      left_shoulder_yaw_joint: 1.0
+      left_elbow_joint: 1.0
+      right_shoulder_pitch_joint: 1.0
+      right_shoulder_roll_joint: 1.0
+      right_shoulder_yaw_joint: 1.0
+      right_elbow_joint: 1.0
+      # The base yaw rate, used only with base_yaw_cbf: 1 rad/s of base turn
+      # then costs as much as 1 rad/s of one joint. Raise it to make the arms
+      # give way before the base does.
+      base_yaw: 1.0
+    # Base yaw rate as a 12th QP control; set it together with base_yaw_cbf
+    # of cmd_vel_cbf_node, which applies the result. The QP counts the yaw
+    # rate toward the human and workspace barriers, so the yaw control is
+    # left out of them while /cbf/yaw_rate_safe has no subscriber.
+    base_yaw_cbf: false
+    # false: the QP may start or reverse a turn within max_yaw_rate, so the
+    # base turns away from a human by itself, also with a neutral stick, and
+    # nothing turns it back. qp_weights.base_yaw sets how readily.
+    # true: the QP may only slow the commanded turn, down to a stop.
+    base_yaw_slow_only: false
+    max_yaw_rate: 1.0          # [rad/s], the policy's trained yaw range
+    # Older /cmd_vel gives a nominal yaw rate of 0. Must be above 0.
+    yaw_cmd_timeout_sec: 0.2
 
 workspace_manager_node:
   ros__parameters:
@@ -59,10 +91,56 @@ workspace_cmd_vel_node:
     rate_hz: 50.0
     workspace_frame: "workspace"
     pelvis_frame: "pelvis"
-    path_speed: 0.35
-    tracking_radius: 0.1
-    path_resolution: 0.05
-    path_heading_kp: 1.5
+    world_frame: "world"
+    # Mimic (button 1) of the human on /human/pose, worked out in world_frame:
+    # the pose is transformed there from its header.frame_id, so on hardware
+    # the TF world -> fusion_world has to exist (the press is rejected and
+    # mimic pauses without it). The launch decides if the arms copy too.
+    # Position is relative: where the human and the robot stand at the press
+    # are the two origins, and the robot copies the human's displacement from
+    # theirs. Heading is absolute: the robot turns to the human's current
+    # world heading right after the press and keeps tracking it.
+    # Only the workspace CBF (button 3) filters the mimic velocity against
+    # humans; mimic also runs without it, with a warning.
+    #
+    # mirror true: the robot is the human's image in a vertical mirror that
+    # stands still in the world, fixed at the press perpendicular to the line
+    # from the human to the robot. Displacement and heading are reflected in
+    # it and the arm targets swap sides: a human who faces the robot sees it
+    # face them, step to its left when they step to their right, turn right
+    # when they turn left and raise its left arm when they raise their right.
+    # A human who walks toward the robot brings the robot toward them. The
+    # press is rejected when the two are less than 0.2 m apart.
+    # The heading the robot turns to at the press is the mirror image of the
+    # human's, so it depends on where the two stand: toward the human when
+    # they face the robot, parallel to the human when side by side, but away
+    # from the human when the robot stands behind them (it then walks away as
+    # they walk forward), and 90 deg off when it stands diagonally ahead.
+    # Stand face to face or side by side before the press; to follow from
+    # behind, set mirror false.
+    # mirror false: the robot copies the world displacement, the world
+    # heading and the joint targets as they are.
+    mirror: true
+    mimic_position_gain: 1.0      # robot metres per human metre
+    mimic_kp_linear: 1.5
+    mimic_kd_linear: 0.05
+    mimic_kp_yaw: 1.5
+    mimic_kd_yaw: 0.05
+    mimic_position_deadzone: 0.05
+    mimic_yaw_deadzone_deg: 5.0
+    # A human who moves more than this within the window (2 m/s here)
+    # re-anchors the two position origins to where the human and the robot
+    # are now. human_mapping rate-limits /human/pose to 3 m/s, so a tracking
+    # jump arrives as a glide and one step alone never exceeds this. The
+    # heading has no such guard, because an absolute heading has nothing to
+    # re-anchor; human_mapping holds back heading jumps above 60 deg itself.
+    mimic_max_jump: 0.5
+    mimic_jump_window_sec: 0.25
+    # What the target position leads the robot by beyond this is dropped.
+    mimic_max_lead: 1.0
+    # By receipt time on this node's clock, of poses with a new header stamp.
+    human_pose_timeout_sec: 0.5
+    mimic_neutral_publish_sec: 0.5
     center_kp_linear: 0.5
     center_kd_linear: 0.05
     center_kp_yaw: 1.0
@@ -101,7 +179,7 @@ cmd_vel_cbf_node:
     dt: 0.02
     area_cbf: true
     cmd_vel_cbf_enabled: true
-    external_margin_phi: 0.2
+    external_margin_phi: 0.1
     external_gamma: 2.5
     head_collider_radius: 0.3
     world_circle_radius: 1.2
@@ -116,6 +194,14 @@ cmd_vel_cbf_node:
     tf_stale_timeout_sec: 0.5
     max_iter: 200
     solver_tol: 0.001
+    # Take angular.z from /cbf/yaw_rate_safe; set it together with
+    # base_yaw_cbf of g1_cbf_node, which publishes it. Set in only one of the
+    # two nodes it filters nothing.
+    base_yaw_cbf: false
+    max_yaw_rate: 1.0           # [rad/s], clamp on the value taken over
+    # Older values fall back to /cmd_vel's angular.z, unfiltered. Must be
+    # above 0.
+    yaw_rate_timeout_sec: 0.2
 
 origin_cmd_vel_publisher_node:
   ros__parameters:

@@ -81,6 +81,9 @@
     <param from="$(find-pkg-share g1_cbf)/config/params.yaml"/>
     <param name="orchestrator_required" value="true"/>
     <param name="workspace_cbf_available" value="$(var area_cbf)"/>
+    <!-- Mimic (button 1) also forwards /human/upper_body_targets to
+         /upper_body_targets_unsafe; nothing else in this launch publishes it. -->
+    <param name="mimic_upper_body" value="true"/>
     <param name="use_sim_time" value="$(var use_sim_time)"/>
   </node>
 
@@ -88,8 +91,9 @@
     <param from="$(find-pkg-share g1_cbf)/config/params.yaml"/>
     <param name="urdf_path" value="$(var urdf_file)"/>
     <param name="area_cbf" value="$(var area_cbf)"/>
-    <!-- Nothing in this launch publishes /upper_body_targets_unsafe; until a
-         source does, the CBF tracks the default pose so the barriers act. -->
+    <!-- Until mimic mode or an external source publishes
+         /upper_body_targets_unsafe, the CBF tracks the default pose so the
+         barriers act. -->
     <param name="default_pose_without_targets" value="true"/>
     <param name="use_sim_time" value="$(var use_sim_time)"/>
     <remap from="/joint_commands_unsafe" to="/upper_body_targets_unsafe"/>

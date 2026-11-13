@@ -89,6 +89,9 @@
     <param from="$(find-pkg-share g1_cbf)/config/params.yaml"/>
     <param name="orchestrator_required" value="true"/>
     <param name="workspace_cbf_available" value="true"/>
+    <!-- Mimic (button 1) moves the base only: motion_playback owns
+         /upper_body_targets_unsafe. -->
+    <param name="mimic_upper_body" value="false"/>
     <param name="use_sim_time" value="$(var use_sim_time)"/>
   </node>
 

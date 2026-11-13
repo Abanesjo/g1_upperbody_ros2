@@ -1,4 +1,4 @@
-"""Concatenate the latest CapsuleArray of several sources into one."""
+"""Concatenate the latest messages of several sources into one."""
 
 from rclpy.time import Time
 
@@ -6,17 +6,23 @@ from g1_cbf.human_capsules import human_data_is_fresh
 from g1_cbf_msg.msg import CapsuleArray
 
 
-class ColliderMerger:
-    """Keep the latest array of each source and concatenate the fresh ones.
+class LatestMerger:
+    """Keep the latest message of each source and concatenate the fresh ones.
 
-    A source is fresh while its latest array arrived within
+    The messages have a header and one list field, named by the subclass. A
+    source is fresh while its latest message arrived within
     ``stale_timeout_sec`` of ``now`` (0 disables the timeout). Receipt times
     come from the merging node's clock, so clock offsets between the sources
-    cannot drop one. The merged array takes the frame of the first fresh
+    cannot drop one. The merged message takes the frame of the first fresh
     source, and a fresh source in another frame is left out. Its stamp is the
     oldest nonzero stamp of the merged sources, so a consumer's freshness gate
-    judges the oldest measurement in it.
+    judges the oldest measurement in it; a subclass with ``newest_stamp`` set
+    takes the newest one instead.
     """
+
+    message_type = None
+    items_field = None
+    newest_stamp = False
 
     def __init__(self, num_sources, stale_timeout_sec):
         if num_sources < 1:
@@ -33,11 +39,11 @@ class ColliderMerger:
     def merge(self, now):
         """Return ``(merged, skipped)``.
 
-        ``merged`` is a CapsuleArray, or None when no source is fresh.
+        ``merged`` is a ``message_type``, or None when no source is fresh.
         ``skipped`` lists ``(index, reason)`` for every source left out.
         """
         merged = None
-        oldest_stamp = None
+        merged_stamp = None
         skipped = []
         for index, latest in enumerate(self._latest):
             if latest is None:
@@ -53,7 +59,7 @@ class ColliderMerger:
 
             frame_id = str(msg.header.frame_id)
             if merged is None:
-                merged = CapsuleArray()
+                merged = self.message_type()
                 merged.header.frame_id = frame_id
             elif frame_id != merged.header.frame_id:
                 skipped.append((
@@ -63,13 +69,24 @@ class ColliderMerger:
                 ))
                 continue
 
-            merged.capsules.extend(msg.capsules)
+            getattr(merged, self.items_field).extend(
+                getattr(msg, self.items_field)
+            )
             stamp = Time.from_msg(msg.header.stamp)
             if stamp.nanoseconds and (
-                oldest_stamp is None or stamp < oldest_stamp
+                merged_stamp is None
+                or (stamp > merged_stamp if self.newest_stamp
+                    else stamp < merged_stamp)
             ):
-                oldest_stamp = stamp
+                merged_stamp = stamp
 
-        if merged is not None and oldest_stamp is not None:
-            merged.header.stamp = oldest_stamp.to_msg()
+        if merged is not None and merged_stamp is not None:
+            merged.header.stamp = merged_stamp.to_msg()
         return merged, skipped
+
+
+class ColliderMerger(LatestMerger):
+    """Concatenate the capsules of several CapsuleArray sources."""
+
+    message_type = CapsuleArray
+    items_field = 'capsules'

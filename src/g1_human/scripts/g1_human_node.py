@@ -4,6 +4,10 @@
 Uses the same JAX FK as the CBF node to compute capsule endpoints,
 applies a configurable world-frame human pelvis pose, and publishes all collision
 capsules as a CapsuleArray on /human/colliders.
+
+With publish_skeletons it also publishes the human as a ZED body-tracking
+skeleton (zed_msgs/ObjectsStamped, BODY_18) on /human/skeletons, which the
+launch files remap to the topic zedx_driver_ros2's human_mapping reads.
 """
 
 import numpy as np
@@ -25,6 +29,9 @@ from g1_cbf_msg.msg import Capsule, CapsuleArray
 from g1_human.human_body import (
     HUMAN_CAPSULE_NAMES, PELVIS_HEIGHT, STANDING_KNEE_ANGLE, human_capsules,
 )
+from g1_human.exclusive_publisher import ExclusivePublisher
+from g1_human.skeleton import SkeletonMessageBuilder, body18_keypoints_np
+from zed_msgs.msg import ObjectsStamped
 
 DEFAULT_HUMAN_X = 0.5
 DEFAULT_HUMAN_Y = 0.0
@@ -63,6 +70,11 @@ class G1HumanNode(Node):
         self._marker_namespace = str(
             self.get_parameter('marker_namespace').value
         )
+        self.declare_parameter('publish_skeletons', True)
+        # The skeleton's tracking id (Object.label_id) and confidence.
+        # human_mapping follows the most confident body.
+        self.declare_parameter('human_id', 0)
+        self.declare_parameter('skeleton_confidence', 90.0)
 
         # Joint state: 11 CBF-controlled joints, default MJLab home pose.
         self.q_controlled = CONTROLLED_JOINT_DEFAULTS.copy()
@@ -83,6 +95,17 @@ class G1HumanNode(Node):
         self.viz_pub = self.create_publisher(
             MarkerArray, '/human/collider_markers', 10,
         )
+        self._skeleton_pub = None
+        if self.get_parameter('publish_skeletons').value:
+            self._skeleton_builder = SkeletonMessageBuilder(
+                [self.get_parameter('human_id').value],
+                [self.get_parameter('skeleton_confidence').value],
+                WORLD_FRAME,
+            )
+            body18_keypoints_np(self.q_des)  # compile now, not on a tick
+            self._skeleton_pub = ExclusivePublisher(
+                self, ObjectsStamped, '/human/skeletons', SENSOR_QOS,
+            )
 
         # Subscriber for human joint commands
         self.create_subscription(
@@ -165,6 +188,12 @@ class G1HumanNode(Node):
             capsule_data.append((name, float(r), float(hl), a_world, b_world))
 
         self.capsule_pub.publish(capsule_msg)
+
+        if self._skeleton_pub is not None and self._skeleton_pub.active:
+            keypoints = body18_keypoints_np(q, radius_scale=radius_scale)
+            self._skeleton_pub.publish(self._skeleton_builder.build(
+                stamp, keypoints @ R_world.T + t_world, t_world,
+            ))
 
         if self.get_parameter('publish_viz').value:
             geom = self.get_parameter('collision_geometry').value

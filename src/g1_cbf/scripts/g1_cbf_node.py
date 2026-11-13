@@ -6,6 +6,11 @@ The entire pipeline (FK → proximity → QP) runs on GPU via JAX.
 
 Subscribes to /joint_commands_unsafe, applies CBF-QP filtering,
 publishes safe commands on /joint_commands at a fixed rate.
+
+With base_yaw_cbf the base yaw rate is a 12th control of the same QP: the
+nominal value is angular.z of /cmd_vel and the filtered one is published on
+/cbf/yaw_rate_safe for cmd_vel_cbf_node. The QP counts on that yaw rate
+being applied, so it gets a say only while the topic has a subscriber.
 """
 
 import array
@@ -16,10 +21,11 @@ import jax
 import jax.numpy as jnp
 import qpax
 import rclpy
+from geometry_msgs.msg import Twist
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy, HistoryPolicy
 from sensor_msgs.msg import JointState
-from std_msgs.msg import Bool
+from std_msgs.msg import Bool, Float64
 from tf2_ros import TransformException
 
 from cbfpy import CBF
@@ -97,6 +103,57 @@ def clamp_cbf_target(target, q_actual, max_lead):
     )
 
 
+def require_positive(name, value):
+    """The value as a float, or a ValueError unless it is finite and > 0."""
+    value = float(value)
+    if not np.isfinite(value) or value <= 0.0:
+        raise ValueError(f'{name} must be finite and positive')
+    return value
+
+
+def make_safety_filter(cbf, max_iter, yaw_index=None):
+    """cbf.safety_filter with max_iter set, which cbfpy does not expose.
+
+    With yaw_index, the index of the base yaw control, the filter takes
+    yaw_limits = [authority, min, max] after u_des. The authority scales how
+    much the yaw rate counts toward the barriers: at 0 the other controls
+    get the solution of the QP without the yaw control and the yaw rate
+    stays at its nominal value. min and max replace the yaw rate limits of
+    the config for that solve.
+    """
+
+    def _solve(P, q, G, h):
+        x_qp = qpax.solve_qp_elastic_primal(
+            P, q, G, h,
+            penalty=jnp.asarray(cbf.constraint_relaxation_penalties),
+            solver_tol=cbf.solver_tol,
+            max_iter=max_iter,
+        )
+        return x_qp[:cbf.m]
+
+    if yaw_index is None:
+        @jax.jit
+        def _safety_filter(z, u_des, *args, **kwargs):
+            P, q, A, b, G, h = cbf.qp_data(z, u_des, *args, **kwargs)
+            return _solve(P, q, G, h)
+
+        return _safety_filter
+
+    # cbfpy stacks the rows as barriers, u <= u_max, -u <= -u_min.
+    yaw_max_row = cbf.num_cbf + yaw_index
+    yaw_min_row = yaw_max_row + cbf.m
+
+    @jax.jit
+    def _yaw_safety_filter(z, u_des, yaw_limits, *args, **kwargs):
+        P, q, A, b, G, h = cbf.qp_data(z, u_des, *args, **kwargs)
+        G = G.at[:cbf.num_cbf, yaw_index].multiply(yaw_limits[0])
+        h = h.at[yaw_max_row].set(yaw_limits[2])
+        h = h.at[yaw_min_row].set(-yaw_limits[1])
+        return _solve(P, q, G, h)
+
+    return _yaw_safety_filter
+
+
 class G1CBFNode(Node):
     def __init__(self):
         super().__init__('g1_cbf_node')
@@ -148,6 +205,13 @@ class G1CBFNode(Node):
         self.declare_parameter('tf_lookup_timeout_sec', 0.0)
         self.declare_parameter('tf_timeout_sec', 0.0)
         self.declare_parameter('tf_stale_timeout_sec', 0.5)
+        qp_weight_names = list(CONTROLLED_JOINTS) + ['base_yaw']
+        for name in qp_weight_names:
+            self.declare_parameter(f'qp_weights.{name}', 1.0)
+        self.declare_parameter('base_yaw_cbf', False)
+        self.declare_parameter('base_yaw_slow_only', False)
+        self.declare_parameter('max_yaw_rate', 1.0)
+        self.declare_parameter('yaw_cmd_timeout_sec', 0.2)
 
         dt = self.get_parameter('dt').value
         internal_gamma = float(self.get_parameter('internal_gamma').value)
@@ -172,6 +236,30 @@ class G1CBFNode(Node):
             self.get_parameter('world_circle_radius').value
         )
         area_cbf = bool(self.get_parameter('area_cbf').value)
+        # Checked before the TF listener thread starts, which would keep the
+        # process alive after a ValueError.
+        self._base_yaw_cbf = bool(self.get_parameter('base_yaw_cbf').value)
+        self._base_yaw_slow_only = bool(
+            self.get_parameter('base_yaw_slow_only').value
+        )
+        self._max_yaw_rate = require_positive(
+            'max_yaw_rate', self.get_parameter('max_yaw_rate').value,
+        )
+        # Zero is rejected, not read as "no timeout" like human_timeout_sec:
+        # an old yaw command must never stay the nominal one.
+        self._yaw_cmd_timeout_sec = require_positive(
+            'yaw_cmd_timeout_sec',
+            self.get_parameter('yaw_cmd_timeout_sec').value,
+        )
+        qp_weights = [
+            require_positive(
+                f'qp_weights.{name}',
+                self.get_parameter(f'qp_weights.{name}').value,
+            )
+            for name in qp_weight_names
+        ]
+        if not self._base_yaw_cbf:
+            qp_weights = qp_weights[:N_CONTROLLED_JOINTS]
         self._world_frame = normalize_frame(
             self.get_parameter('world_frame').value,
             WORLD_FRAME,
@@ -210,7 +298,6 @@ class G1CBFNode(Node):
             raise ValueError('head_collider_radius must be positive')
         if world_circle_radius <= 0.0:
             raise ValueError('world_circle_radius must be positive')
-
         self.get_logger().info(
             f'CBF params: dt={dt}, '
             f'internal_gamma={internal_gamma}, '
@@ -222,7 +309,10 @@ class G1CBFNode(Node):
             f'head_circle_radius={world_circle_radius}, '
             f'head_collider_radius={head_collider_radius}, '
             f'area_cbf={area_cbf}, '
-            f'max_vel={max_velocity}, geometry={geom}'
+            f'max_vel={max_velocity}, geometry={geom}, '
+            f'base_yaw_cbf={self._base_yaw_cbf}, '
+            f'base_yaw_slow_only={self._base_yaw_slow_only}, '
+            f'qp_weights={qp_weights}'
         )
         if self.get_parameter('publish_viz').value:
             self.get_logger().warn(
@@ -283,6 +373,9 @@ class G1CBFNode(Node):
             external_torso_gamma=external_torso_gamma,
             external_pair_slots=self._external_pair_slots,
             internal_pair_slots=self._internal_pair_slots,
+            cost_weights=qp_weights,
+            base_yaw_control=self._base_yaw_cbf,
+            max_yaw_rate=self._max_yaw_rate,
         )
         self.cbf = CBF.from_config(config)
         self._select_active_external_pairs_jit = jax.jit(partial(
@@ -300,27 +393,15 @@ class G1CBFNode(Node):
                 internal_pair_slots=self._internal_pair_slots,
             ))
 
-        # Patch safety_filter to pass max_iter (cbfpy doesn't expose it)
-        max_iter = self.get_parameter('max_iter').value
-        cbf_ref = self.cbf
-
-        @jax.jit
-        def _safety_filter(z, u_des, *args, **kwargs):
-            P, q, A, b, G, h = cbf_ref.qp_data(z, u_des, *args, **kwargs)
-            x_qp = qpax.solve_qp_elastic_primal(
-                P, q, G, h,
-                penalty=jnp.asarray(cbf_ref.constraint_relaxation_penalties),
-                solver_tol=cbf_ref.solver_tol,
-                max_iter=max_iter,
-            )
-            return x_qp[:cbf_ref.m]
-
-        self.cbf.safety_filter = _safety_filter
+        self.cbf.safety_filter = make_safety_filter(
+            self.cbf, self.get_parameter('max_iter').value,
+            yaw_index=N_CONTROLLED_JOINTS if self._base_yaw_cbf else None,
+        )
 
         # Warmup call (JIT compilation)
         import time as _time
-        _z = jnp.zeros(N_CONTROLLED_JOINTS)
-        _u = jnp.zeros(N_CONTROLLED_JOINTS)
+        _z = jnp.zeros(config.num_controls)
+        _u = jnp.zeros(config.num_controls)
         _ql = jnp.zeros(N_LEG_JOINTS)
         _hc = jnp.zeros((N_HUMAN_CAPSULES, 7))
         _pairs = jnp.zeros((self._external_pair_slots, 2), dtype=jnp.int32)
@@ -333,9 +414,15 @@ class G1CBFNode(Node):
         _circle_radius = jnp.array(world_circle_radius, dtype=jnp.float64)
         _head_radius = jnp.array(head_collider_radius, dtype=jnp.float64)
         _head_circle_enabled = jnp.array(False)
+        # The same argument types as in _tick, so the first tick does not
+        # compile again.
+        _yaw = (
+            (np.array([1.0, -self._max_yaw_rate, self._max_yaw_rate]),)
+            if self._base_yaw_cbf else ()
+        )
         t0 = _time.monotonic()
         _ = self.cbf.safety_filter(
-            _z, _u, _ql, _hc, _pairs, _pair_mask,
+            _z, _u, *_yaw, _ql, _hc, _pairs, _pair_mask,
             _internal_pairs, _internal_mask, _pelvis_pos, _pelvis_quat,
             _workspace_center_xy, _circle_radius, _head_radius,
             _head_circle_enabled,
@@ -363,6 +450,8 @@ class G1CBFNode(Node):
         )
         self._human_capsules = []
         self._last_human_time = None
+        self._yaw_cmd = 0.0
+        self._yaw_cmd_time = None
         self._default_pose_logged = False
         self._no_internal_pairs = (
             jnp.zeros((self._internal_pair_slots, 4), dtype=jnp.int32),
@@ -409,6 +498,14 @@ class G1CBFNode(Node):
             WorkspaceState, '/cbf/workspace_state',
             self._workspace_state_cb, cbf_enabled_qos,
         )
+        self.yaw_rate_pub = None
+        if self._base_yaw_cbf:
+            self.create_subscription(
+                Twist, '/cmd_vel', self._cmd_vel_cb, sensor_qos,
+            )
+            self.yaw_rate_pub = self.create_publisher(
+                Float64, '/cbf/yaw_rate_safe', sensor_qos,
+            )
 
         # Publisher
         self.cmd_pub = self.create_publisher(
@@ -496,6 +593,10 @@ class G1CBFNode(Node):
             msg.header.stamp,
             self.get_clock().now(),
         )
+
+    def _cmd_vel_cb(self, msg: Twist):
+        self._yaw_cmd = float(msg.angular.z)
+        self._yaw_cmd_time = self.get_clock().now()
 
     def _cbf_enabled_cb(self, msg: Bool):
         enabled = bool(msg.data)
@@ -631,15 +732,39 @@ class G1CBFNode(Node):
             head_circle_enabled_jnp,
         ) = self._head_circle_args(pelvis_pose, workspace_state)
 
-        # Single CBF call — FK + proximity + QP all on GPU
-        dq_safe_jnp = self.cbf.safety_filter(
-            z, u_des, q_legs_jnp, human_caps, pair_indices_jnp, pair_mask_jnp,
-            internal_indices_jnp, internal_mask_jnp, pelvis_position_jnp,
-            pelvis_quat_jnp, workspace_center_xy_jnp,
+        barrier_args = (
+            q_legs_jnp, human_caps, pair_indices_jnp,
+            pair_mask_jnp, internal_indices_jnp, internal_mask_jnp,
+            pelvis_position_jnp, pelvis_quat_jnp, workspace_center_xy_jnp,
             world_circle_radius_jnp, head_collider_radius_jnp,
             head_circle_enabled_jnp,
         )
-        dq_safe = np.asarray(dq_safe_jnp)
+
+        # Single CBF call — FK + proximity + QP all on GPU
+        if self._base_yaw_cbf:
+            # With the base yaw as 12th control, the state gets the yaw
+            # measured from the current heading (0) and the nominal control
+            # the commanded yaw rate. Pair selection above and the target
+            # below stay 11 joints.
+            yaw_nominal = self._nominal_yaw_rate()
+            yaw_limits = self._yaw_limits(yaw_nominal)
+            u_safe = np.asarray(self.cbf.safety_filter(
+                np.append(z, 0.0), np.append(u_des, yaw_nominal), yaw_limits,
+                *barrier_args,
+            ))
+            dq_safe = u_safe[:N_CONTROLLED_JOINTS]
+            if np.all(np.isfinite(u_safe)):
+                # Without authority the QP leaves the yaw rate nominal up to
+                # the solver tolerance; the clip removes the same tolerance
+                # at the bounds.
+                yaw_safe = yaw_nominal if yaw_limits[0] == 0.0 else np.clip(
+                    u_safe[N_CONTROLLED_JOINTS], yaw_limits[1], yaw_limits[2],
+                )
+                self.yaw_rate_pub.publish(Float64(data=float(yaw_safe)))
+        else:
+            dq_safe = np.asarray(
+                self.cbf.safety_filter(z, u_des, *barrier_args)
+            )
 
         # Integrate safe velocity into persistent target
         self.q_cbf_target += dq_safe * dt
@@ -674,6 +799,41 @@ class G1CBFNode(Node):
     # Helpers
     # ------------------------------------------------------------------
 
+    def _nominal_yaw_rate(self):
+        """Commanded yaw rate from /cmd_vel, or zero when it is not fresh."""
+        if self._yaw_cmd_time is None or not np.isfinite(self._yaw_cmd):
+            return 0.0
+        age = (
+            self.get_clock().now() - self._yaw_cmd_time
+        ).nanoseconds * 1e-9
+        if not 0.0 <= age <= self._yaw_cmd_timeout_sec:
+            return 0.0
+        return float(
+            np.clip(self._yaw_cmd, -self._max_yaw_rate, self._max_yaw_rate)
+        )
+
+    def _yaw_limits(self, yaw_nominal):
+        """[authority, min, max] of the yaw control for make_safety_filter."""
+        limit = self._max_yaw_rate
+        if self.yaw_rate_pub.get_subscription_count() == 0:
+            # A yaw rate that nothing applies must not count toward the
+            # barriers: the arms would avoid a human by less than they do
+            # without base_yaw_cbf.
+            self.get_logger().warn(
+                'base_yaw_cbf is on, but /cbf/yaw_rate_safe has no '
+                'subscriber (cmd_vel_cbf_node with base_yaw_cbf); the QP '
+                'runs without the base yaw',
+                throttle_duration_sec=5.0,
+            )
+            return np.array([0.0, -limit, limit])
+        if not self._base_yaw_slow_only:
+            return np.array([1.0, -limit, limit])
+        if yaw_nominal == 0.0:
+            # Nothing to slow down; [0, 0] bounds would leave the solver no
+            # interior.
+            return np.array([0.0, -limit, limit])
+        return np.array([1.0, min(0.0, yaw_nominal), max(0.0, yaw_nominal)])
+
     def _publish_disabled_command(self):
         """Follow measured joints directly while bypassing every CBF."""
         self.q_cbf_target = self.q_ctrl.copy()
@@ -691,6 +851,11 @@ class G1CBFNode(Node):
     def _publish_localization_hold_command(self):
         """Hold measured joints when required world localization is unsafe."""
         self._publish_disabled_command()
+        if self._base_yaw_cbf:
+            # Stop the turn as well. Staying silent would make
+            # cmd_vel_cbf_node fall back to the unfiltered yaw command while
+            # the arms are held.
+            self.yaw_rate_pub.publish(Float64(data=0.0))
 
     def _publish_empty_active_pairs(self, stamp):
         if self.active_pairs_pub.get_subscription_count() == 0:

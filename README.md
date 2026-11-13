@@ -38,6 +38,12 @@ If you are running on the Unitree G1's in-built computer or a jetson, build inst
 docker compose -f docker-compose-jetson.yaml up --build
 ```
 
+On the G1's in-built computer the launches fail with `chrt: failed to set pid 0's policy: Operation not permitted` until the host allows real-time priority in containers. Run this once on that computer (not in the container), before the command above. It asks before it restarts Docker, and does nothing on a computer that does not need it.
+
+```
+./setup_host_rt.sh
+```
+
 Before proceeding, it's advised to wait until the container finishes compiling the ros packages, which is when you see the message
 
  **"g1_upperbody_ros2  | Summary: 11 packages finished [27.7s]"**
