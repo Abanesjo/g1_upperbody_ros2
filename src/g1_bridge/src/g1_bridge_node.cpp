@@ -103,6 +103,14 @@ class G1BridgeNode : public rclcpp::Node {
           std::chrono::duration<double>(1.0 / state_publish_rate));
     }
     gravity_enabled_ = g1_bridge::GravityFeedforwardEnabled(wbc_, gravity);
+    // On simulation time a LowState ages with /clock: a simulator can pause
+    // between rendered frames for longer than kGravityStateTimeout of wall
+    // time, and the state it sent last is then still the current one. On the
+    // robot the steady clock is used, which no clock adjustment can move.
+    lowstate_age_clock_ =
+        this->get_parameter("use_sim_time").as_bool()
+            ? this->get_clock()
+            : std::make_shared<rclcpp::Clock>(RCL_STEADY_TIME);
 
     if (gravity_enabled_) {
       gravity_compensation_ =
@@ -332,7 +340,7 @@ class G1BridgeNode : public rclcpp::Node {
         mode_machine_ = state.mode_machine;
         mode_pr_ = state.mode_pr;
         gravity_torques_ = gravity_torques;
-        last_lowstate_time_ = std::chrono::steady_clock::now();
+        last_lowstate_time_ = lowstate_age_clock_->now();
         has_state_ = true;
       }
       if (!StatePublishDue()) {
@@ -447,7 +455,8 @@ class G1BridgeNode : public rclcpp::Node {
       inputs.mode_machine = mode_machine_;
       inputs.gravity_torques = gravity_torques_;
       inputs.lowstate_age =
-          std::chrono::steady_clock::now() - last_lowstate_time_;
+          (lowstate_age_clock_->now() - last_lowstate_time_)
+              .to_chrono<std::chrono::steady_clock::duration>();
     }
     inputs.state = current_state_;
     inputs.target_positions = target_positions_;
@@ -488,6 +497,8 @@ class G1BridgeNode : public rclcpp::Node {
   bool has_latest_safe_cmd_{false};
   bool wbc_{true};
   bool gravity_enabled_{false};
+  // The clock a LowState ages on: /clock on simulation time, else steady.
+  rclcpp::Clock::SharedPtr lowstate_age_clock_;
 
   // Used by the SDK lowstate thread only.
   std::vector<double> measured_positions_;
@@ -498,7 +509,8 @@ class G1BridgeNode : public rclcpp::Node {
   // Written by the SDK lowstate thread, read by the ROS callbacks.
   std::mutex robot_state_mutex_;
   g1_bridge::JointArray gravity_torques_{};
-  std::chrono::steady_clock::time_point last_lowstate_time_{};
+  // From lowstate_age_clock_; read only once has_state_ is set.
+  rclcpp::Time last_lowstate_time_;
   uint8_t mode_machine_{};
   uint8_t mode_pr_{};
   bool has_state_{false};

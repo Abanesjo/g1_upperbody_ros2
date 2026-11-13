@@ -42,7 +42,9 @@
   </group>
 
   <node pkg="joy" exec="joy_node" name="joy_node" output="screen">
-    <param name="use_sim_time" value="$(var use_sim_time)"/>
+    <!-- Wall time: a joystick is read in real time, and joy_node stops
+         repeating a held stick when simulation time restarts. -->
+    <param name="use_sim_time" value="false"/>
   </node>
 
   <node pkg="rviz2" exec="rviz2" name="rviz2" output="screen" if="$(var rviz)"
