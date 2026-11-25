@@ -7,10 +7,20 @@ The entire pipeline (FK → proximity → QP) runs on GPU via JAX.
 Subscribes to /joint_commands_unsafe, applies CBF-QP filtering,
 publishes safe commands on /joint_commands at a fixed rate.
 
+The barriers are self-collision, always, and the robot-human capsule pairs
+while /cbf/external_enabled is true and /human/colliders is fresh. Both are
+evaluated in the pelvis frame. The human capsules arrive in the world frame,
+so the TF world -> pelvis is needed exactly while there are human capsules
+to avoid; when it is then missing or stale, the node holds the measured
+joints instead of solving. Keeping the robot inside the workspace circle is
+not this node's job: that constrains the pelvis position, which only the
+base velocity can change (cmd_vel_cbf_node).
+
 With base_yaw_cbf the base yaw rate is a 12th control of the same QP: the
 nominal value is angular.z of /cmd_vel and the filtered one is published on
-/cbf/yaw_rate_safe for cmd_vel_cbf_node. The QP counts on that yaw rate
-being applied, so it gets a say only while the topic has a subscriber.
+/cbf/yaw_rate_safe for cmd_vel_cbf_node. Turning the base only changes the
+robot-human barriers. The QP counts on that yaw rate being applied, so it
+gets a say only while the topic has a subscriber.
 """
 
 import array
@@ -58,11 +68,7 @@ from g1_cbf.tf_pose import (
     normalize_frame,
     resolve_lookup_timeout_sec,
 )
-from g1_cbf_msg.msg import (
-    ActiveCollisionPairs,
-    CapsuleArray,
-    WorkspaceState,
-)
+from g1_cbf_msg.msg import ActiveCollisionPairs, CapsuleArray
 
 WORLD_FRAME = 'world'
 PELVIS_FRAME = 'pelvis'
@@ -92,8 +98,8 @@ def clamp_cbf_target(target, q_actual, max_lead):
 
     Without the range limit the target winds up past a joint's mechanical
     stop whenever a barrier keeps pushing that joint (for example the waist
-    holding the head inside the workspace circle), and the policy then sees a
-    command far outside its training range.
+    leaning the torso away from a human), and the policy then sees a command
+    far outside its training range.
     """
     target = np.clip(target, q_actual - max_lead, q_actual + max_lead)
     return np.clip(
@@ -195,10 +201,6 @@ class G1CBFNode(Node):
         self.declare_parameter('internal_activation_distance', 0.20)
         self.declare_parameter('internal_max_active_pairs', 48)
         self.declare_parameter('internal_always_keep_nearest', 12)
-        self.declare_parameter('area_cbf', True)
-        self.declare_parameter('head_circle_cbf_enabled', True)
-        self.declare_parameter('head_collider_radius', 0.3)
-        self.declare_parameter('world_circle_radius', 3.0)
         self.declare_parameter('world_frame', WORLD_FRAME)
         self.declare_parameter('pelvis_frame', PELVIS_FRAME)
         self.declare_parameter('human_timeout_sec', 0.5)
@@ -229,13 +231,6 @@ class G1CBFNode(Node):
             self.get_parameter('external_torso_gamma').value
         )
         max_velocity = self.get_parameter('max_velocity').value
-        head_collider_radius = float(
-            self.get_parameter('head_collider_radius').value
-        )
-        world_circle_radius = float(
-            self.get_parameter('world_circle_radius').value
-        )
-        area_cbf = bool(self.get_parameter('area_cbf').value)
         # Checked before the TF listener thread starts, which would keep the
         # process alive after a ValueError.
         self._base_yaw_cbf = bool(self.get_parameter('base_yaw_cbf').value)
@@ -294,10 +289,6 @@ class G1CBFNode(Node):
             raise ValueError(
                 "collision_geometry must be 'capsules' or 'spheres'"
             )
-        if head_collider_radius <= 0.0:
-            raise ValueError('head_collider_radius must be positive')
-        if world_circle_radius <= 0.0:
-            raise ValueError('world_circle_radius must be positive')
         self.get_logger().info(
             f'CBF params: dt={dt}, '
             f'internal_gamma={internal_gamma}, '
@@ -306,9 +297,6 @@ class G1CBFNode(Node):
             f'internal_margin_phi={internal_margin_phi}, '
             f'external_margin_phi={external_margin_phi}, '
             f'external_torso_margin_phi={external_torso_margin_phi}, '
-            f'head_circle_radius={world_circle_radius}, '
-            f'head_collider_radius={head_collider_radius}, '
-            f'area_cbf={area_cbf}, '
             f'max_vel={max_velocity}, geometry={geom}, '
             f'base_yaw_cbf={self._base_yaw_cbf}, '
             f'base_yaw_slow_only={self._base_yaw_slow_only}, '
@@ -408,12 +396,6 @@ class G1CBFNode(Node):
         _pair_mask = jnp.zeros(self._external_pair_slots, dtype=bool)
         _internal_pairs = jnp.zeros((self._internal_pair_slots, 4), dtype=jnp.int32)
         _internal_mask = jnp.zeros(self._internal_pair_slots, dtype=bool)
-        _pelvis_pos = jnp.zeros(3)
-        _pelvis_quat = jnp.array([0.0, 0.0, 0.0, 1.0])
-        _workspace_center_xy = jnp.zeros(2)
-        _circle_radius = jnp.array(world_circle_radius, dtype=jnp.float64)
-        _head_radius = jnp.array(head_collider_radius, dtype=jnp.float64)
-        _head_circle_enabled = jnp.array(False)
         # The same argument types as in _tick, so the first tick does not
         # compile again.
         _yaw = (
@@ -423,9 +405,7 @@ class G1CBFNode(Node):
         t0 = _time.monotonic()
         _ = self.cbf.safety_filter(
             _z, _u, *_yaw, _ql, _hc, _pairs, _pair_mask,
-            _internal_pairs, _internal_mask, _pelvis_pos, _pelvis_quat,
-            _workspace_center_xy, _circle_radius, _head_radius,
-            _head_circle_enabled,
+            _internal_pairs, _internal_mask,
         )
         jit_time = _time.monotonic() - t0
         self.get_logger().info(
@@ -443,11 +423,6 @@ class G1CBFNode(Node):
         self.q_cbf_target = None
         self._cbf_enabled = False
         self._external_enabled = False
-        self._workspace_state = (
-            np.zeros(2, dtype=np.float64),
-            False,
-            0,
-        )
         self._human_capsules = []
         self._last_human_time = None
         self._yaw_cmd = 0.0
@@ -493,10 +468,6 @@ class G1CBFNode(Node):
         self.create_subscription(
             Bool, '/cbf/external_enabled',
             self._external_enabled_cb, cbf_enabled_qos,
-        )
-        self.create_subscription(
-            WorkspaceState, '/cbf/workspace_state',
-            self._workspace_state_cb, cbf_enabled_qos,
         )
         self.yaw_rate_pub = None
         if self._base_yaw_cbf:
@@ -625,17 +596,6 @@ class G1CBFNode(Node):
             f'External human-collision CBF {state}'
         )
 
-    def _workspace_state_cb(self, msg: WorkspaceState):
-        center_xy = np.array([
-            msg.transform.translation.x,
-            msg.transform.translation.y,
-        ], dtype=np.float64)
-        self._workspace_state = (
-            center_xy,
-            bool(msg.enabled),
-            int(msg.generation),
-        )
-
     # ------------------------------------------------------------------
     # Main control loop
     # ------------------------------------------------------------------
@@ -665,20 +625,19 @@ class G1CBFNode(Node):
                 )
             q_des = CONTROLLED_JOINT_DEFAULTS
 
+        # The human capsules are in the world frame and the barriers in the
+        # pelvis frame, so world -> pelvis is needed whenever there are
+        # capsules to avoid, and only then: self-collision does not depend on
+        # where the robot stands. Without a usable pose the capsules cannot
+        # be placed, so hold the measured joints instead of moving the arms
+        # with no human constraints.
         human_capsules = self._active_human_capsules()
-        workspace_state = self._workspace_state
-        needs_pelvis_pose = self._needs_pelvis_pose(
-            human_capsules,
-            workspace_state,
-        )
-        pelvis_pose = (
-            self._lookup_pelvis_pose()
-            if needs_pelvis_pose
-            else None
-        )
-        if needs_pelvis_pose and pelvis_pose is None:
-            self._publish_localization_hold_command()
-            return
+        pelvis_pose = None
+        if human_capsules:
+            pelvis_pose = self._lookup_pelvis_pose()
+            if pelvis_pose is None:
+                self._publish_localization_hold_command()
+                return
 
         dt = self.get_parameter('dt').value
         K = self.get_parameter('K').value
@@ -723,21 +682,11 @@ class G1CBFNode(Node):
         internal_indices_jnp, internal_mask_jnp, internal_clearances_jnp = (
             self._select_active_internal_pairs(z, q_legs_jnp)
         )
-        (
-            pelvis_position_jnp,
-            pelvis_quat_jnp,
-            workspace_center_xy_jnp,
-            world_circle_radius_jnp,
-            head_collider_radius_jnp,
-            head_circle_enabled_jnp,
-        ) = self._head_circle_args(pelvis_pose, workspace_state)
 
+        # In the order of G1CollisionCBFConfig.h_1 after the state.
         barrier_args = (
             q_legs_jnp, human_caps, pair_indices_jnp,
             pair_mask_jnp, internal_indices_jnp, internal_mask_jnp,
-            pelvis_position_jnp, pelvis_quat_jnp, workspace_center_xy_jnp,
-            world_circle_radius_jnp, head_collider_radius_jnp,
-            head_circle_enabled_jnp,
         )
 
         # Single CBF call — FK + proximity + QP all on GPU
@@ -940,15 +889,6 @@ class G1CBFNode(Node):
             return None
         return pose
 
-    def _needs_pelvis_pose(self, human_capsules, workspace_state):
-        _, workspace_enabled, _ = workspace_state
-        head_circle_enabled = (
-            workspace_enabled
-            and bool(self.get_parameter('area_cbf').value)
-            and bool(self.get_parameter('head_circle_cbf_enabled').value)
-        )
-        return head_circle_enabled or bool(human_capsules)
-
     def _current_human_capsules(self):
         if not self._human_capsules:
             return []
@@ -1031,44 +971,6 @@ class G1CBFNode(Node):
                 self.get_parameter('internal_filter_enabled').value,
                 dtype=bool,
             ),
-        )
-
-    def _head_circle_args(self, pelvis_pose, workspace_state):
-        workspace_center_xy, workspace_enabled, _ = workspace_state
-        configured_enabled = (
-            workspace_enabled
-            and bool(self.get_parameter('area_cbf').value)
-            and bool(self.get_parameter('head_circle_cbf_enabled').value)
-        )
-        enabled = configured_enabled and pelvis_pose is not None
-        if configured_enabled and pelvis_pose is None:
-            self.get_logger().warn(
-                'head_circle_cbf_enabled is true, but TF '
-                f'{self._tf_pose_lookup.describe()} is unavailable; '
-                'head-circle CBF is disabled for this tick',
-                throttle_duration_sec=2.0,
-            )
-        pelvis_position = (
-            pelvis_pose.position if pelvis_pose is not None
-            else np.zeros(3, dtype=np.float64)
-        )
-        pelvis_quat = (
-            pelvis_pose.quat if pelvis_pose is not None
-            else np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
-        )
-        return (
-            np.asarray(pelvis_position, dtype=np.float64),
-            np.asarray(pelvis_quat, dtype=np.float64),
-            np.asarray(workspace_center_xy, dtype=np.float64),
-            np.asarray(
-                self.get_parameter('world_circle_radius').value,
-                dtype=np.float64,
-            ),
-            np.asarray(
-                self.get_parameter('head_collider_radius').value,
-                dtype=np.float64,
-            ),
-            np.asarray(enabled, dtype=bool),
         )
 
     def _publish_active_pairs(self, stamp, pair_indices, pair_mask, clearances,

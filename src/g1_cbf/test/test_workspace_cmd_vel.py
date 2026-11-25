@@ -496,9 +496,46 @@ def test_mimic_does_not_need_the_workspace():
     assert node._authority == _MODULE.AUTHORITY_JOYSTICK
     _press(node, 1)
     assert node._authority == _MODULE.AUTHORITY_MIMIC
-    # Nothing filters the base velocity against humans in that case.
+    # Nothing would filter the base velocity against humans, so the base is
+    # not moved in that case.
     assert len(node.warnings) == 1
     assert 'without the workspace CBF' in node.warnings[0]
+    assert 'the base stays still' in node.warnings[0]
+
+
+def test_mimic_without_the_workspace_keeps_the_base_still():
+    node = _node(workspace_enabled=False, mimic_upper_body=True)
+    _human(node, 5.0, 5.0, 0.0)
+    _robot(node, 0.0, 0.0, 0.0)
+    _press(node, 1)
+    assert node._authority == _MODULE.AUTHORITY_MIMIC
+
+    # Neither the displacement nor the heading reaches the base.
+    _human(node, 5.3, 5.2, 1.0)
+    assert _velocity(_tick(node)) == pytest.approx((0.0, 0.0, 0.0))
+
+    # The upper body is still copied.
+    node._human_targets_cb(JointState(
+        name=list(CONTROLLED_JOINTS),
+        position=[0.1] * len(CONTROLLED_JOINTS),
+    ))
+    assert len(node._upper_body_pub.messages) == 1
+
+
+def test_enabling_the_workspace_during_mimic_starts_from_where_they_are():
+    node = _node(workspace_enabled=False)
+    _human(node, 5.0, 5.0, 0.0)
+    _robot(node, 0.0, 0.0, 0.0)
+    _press(node, 1)
+    _human(node, 5.3, 5.0, 0.0)
+    assert _velocity(_tick(node)) == pytest.approx((0.0, 0.0, 0.0))
+
+    # The 0.3 m walked while the base was held is not caught up on.
+    node._workspace_state_cb(_workspace_state(1, True, stamp_sec=12))
+    _human(node, 5.3, 5.0, 0.0)
+    assert _velocity(_tick(node)) == pytest.approx((0.0, 0.0, 0.0))
+    _human(node, 5.5, 5.0, 0.0)
+    assert _velocity(_tick(node))[0] == pytest.approx(0.3)
 
 
 def test_mimic_with_the_workspace_enabled_does_not_warn():
@@ -573,7 +610,8 @@ def test_workspace_changes_do_not_end_or_move_mimic():
     assert not node.warnings
     node._workspace_state_cb(_workspace_state(1, False))
     assert node._authority == _MODULE.AUTHORITY_MIMIC
-    assert _velocity(_tick(node)) == pytest.approx(before)
+    # Mimic stays on, but without the workspace the base is held.
+    assert _velocity(_tick(node)) == pytest.approx((0.0, 0.0, 0.0))
     assert len(node.warnings) == 1
     assert 'Workspace CBF off during mimic' in node.warnings[0]
 

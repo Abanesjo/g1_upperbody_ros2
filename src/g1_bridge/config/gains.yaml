@@ -15,22 +15,46 @@ g1_bridge_node:
       right_knee_joint:        {kp: 99.1,  kd: 6.3}
       right_ankle_pitch_joint: {kp: 28.5,  kd: 1.8}
       right_ankle_roll_joint:  {kp: 28.5,  kd: 1.8}
+      # ORIGINAL waist and arm gains, the ones the policies trained with.
+      # To go back, uncomment this block and comment out the one below.
+      # # Waist: 7520_14 (yaw), dual 5020 (roll/pitch)
+      # waist_yaw_joint:            {kp: 40.2,  kd: 2.6}
+      # waist_roll_joint:           {kp: 28.5,  kd: 1.8}
+      # waist_pitch_joint:          {kp: 28.5,  kd: 1.8}
+      # # Arms: 5020 (shoulder/elbow/wrist_roll), 4010 (wrist pitch/yaw)
+      # left_shoulder_pitch_joint:  {kp: 14.3,  kd: 0.9}
+      # left_shoulder_roll_joint:   {kp: 14.3,  kd: 0.9}
+      # left_shoulder_yaw_joint:    {kp: 14.3,  kd: 0.9}
+      # left_elbow_joint:           {kp: 14.3,  kd: 0.9}
+      # left_wrist_roll_joint:      {kp: 14.3,  kd: 0.9}
+      # left_wrist_pitch_joint:     {kp: 16.8,  kd: 1.1}
+      # left_wrist_yaw_joint:       {kp: 16.8,  kd: 1.1}
+      # right_shoulder_pitch_joint: {kp: 14.3,  kd: 0.9}
+      # right_shoulder_roll_joint:  {kp: 14.3,  kd: 0.9}
+      # right_shoulder_yaw_joint:   {kp: 14.3,  kd: 0.9}
+      # right_elbow_joint:          {kp: 14.3,  kd: 0.9}
+      # right_wrist_roll_joint:     {kp: 14.3,  kd: 0.9}
+      # right_wrist_pitch_joint:    {kp: 16.8,  kd: 1.1}
+      # right_wrist_yaw_joint:      {kp: 16.8,  kd: 1.1}
+
+      # STIFFER waist, shoulder and elbow gains (wrists unchanged), from the
+      # g1_vel_isaaclab gain sweep (scripts/sweep_upper_body_gains.py).
       # Waist: 7520_14 (yaw), dual 5020 (roll/pitch)
-      waist_yaw_joint:         {kp: 40.2,  kd: 2.6}
-      waist_roll_joint:        {kp: 28.5,  kd: 1.8}
-      waist_pitch_joint:       {kp: 28.5,  kd: 1.8}
+      waist_yaw_joint:            {kp: 100.0, kd: 5.0}
+      waist_roll_joint:           {kp: 100.0, kd: 5.0}
+      waist_pitch_joint:          {kp: 100.0, kd: 5.0}
       # Arms: 5020 (shoulder/elbow/wrist_roll), 4010 (wrist pitch/yaw)
-      left_shoulder_pitch_joint:  {kp: 14.3,  kd: 0.9}
-      left_shoulder_roll_joint:   {kp: 14.3,  kd: 0.9}
-      left_shoulder_yaw_joint:    {kp: 14.3,  kd: 0.9}
-      left_elbow_joint:           {kp: 14.3,  kd: 0.9}
+      left_shoulder_pitch_joint:  {kp: 60.0,  kd: 2.0}
+      left_shoulder_roll_joint:   {kp: 60.0,  kd: 2.0}
+      left_shoulder_yaw_joint:    {kp: 60.0,  kd: 2.0}
+      left_elbow_joint:           {kp: 60.0,  kd: 2.0}
       left_wrist_roll_joint:      {kp: 14.3,  kd: 0.9}
       left_wrist_pitch_joint:     {kp: 16.8,  kd: 1.1}
       left_wrist_yaw_joint:       {kp: 16.8,  kd: 1.1}
-      right_shoulder_pitch_joint: {kp: 14.3,  kd: 0.9}
-      right_shoulder_roll_joint:  {kp: 14.3,  kd: 0.9}
-      right_shoulder_yaw_joint:   {kp: 14.3,  kd: 0.9}
-      right_elbow_joint:          {kp: 14.3,  kd: 0.9}
+      right_shoulder_pitch_joint: {kp: 60.0,  kd: 2.0}
+      right_shoulder_roll_joint:  {kp: 60.0,  kd: 2.0}
+      right_shoulder_yaw_joint:   {kp: 60.0,  kd: 2.0}
+      right_elbow_joint:          {kp: 60.0,  kd: 2.0}
       right_wrist_roll_joint:     {kp: 14.3,  kd: 0.9}
       right_wrist_pitch_joint:    {kp: 16.8,  kd: 1.1}
       right_wrist_yaw_joint:      {kp: 16.8,  kd: 1.1}

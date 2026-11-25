@@ -42,6 +42,11 @@ class SimTimeRateLimiter {
 // /pose/pelvis. It only listens: it writes no rt/lowcmd and makes no motion
 // service calls, so it can run before and independently of g1_bridge_node.
 // It is the source of /clock and must not itself run on simulation time.
+//
+// The simulator stamps the pelvis pose in simulation time. With
+// wall_time_stamps the pose is stamped with this node's wall clock on
+// arrival instead, for a session whose other nodes run on wall time, as when
+// a real camera's humans share the world with the simulated robot.
 class SimRelayNode : public rclcpp::Node {
  public:
   SimRelayNode() : Node("sim_relay_node") {
@@ -59,6 +64,9 @@ class SimRelayNode : public rclcpp::Node {
         this->declare_parameter<double>("clock_rate", 250.0));
     pelvis_pose_limiter_ = std::make_unique<SimTimeRateLimiter>(
         this->declare_parameter<double>("pelvis_pose_rate", 100.0));
+
+    wall_time_stamps_ =
+        this->declare_parameter<bool>("wall_time_stamps", false);
 
     clock_pub_ = this->create_publisher<rosgraph_msgs::msg::Clock>(
         "/clock", rclcpp::ClockQoS());
@@ -86,7 +94,10 @@ class SimRelayNode : public rclcpp::Node {
           PelvisPoseCallback(pose);
         });
 
-    RCLCPP_INFO(this->get_logger(), "Simulator relay node started");
+    RCLCPP_INFO(this->get_logger(),
+                "Simulator relay node started; /pose/pelvis is stamped in %s "
+                "time",
+                wall_time_stamps_ ? "wall" : "simulation");
   }
 
  private:
@@ -114,8 +125,12 @@ class SimRelayNode : public rclcpp::Node {
     }
     try {
       geometry_msgs::msg::PoseStamped msg;
-      msg.header.stamp.sec = pose.stamp.sec;
-      msg.header.stamp.nanosec = pose.stamp.nanosec;
+      if (wall_time_stamps_) {
+        msg.header.stamp = this->now();
+      } else {
+        msg.header.stamp.sec = pose.stamp.sec;
+        msg.header.stamp.nanosec = pose.stamp.nanosec;
+      }
       msg.header.frame_id = pose.frame_id;
       msg.pose.position.x = pose.position[0];
       msg.pose.position.y = pose.position[1];
@@ -136,6 +151,7 @@ class SimRelayNode : public rclcpp::Node {
   rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr
       pelvis_pose_pub_;
   // Each is used by one SDK thread.
+  bool wall_time_stamps_ = false;
   std::unique_ptr<SimTimeRateLimiter> clock_limiter_;
   std::unique_ptr<SimTimeRateLimiter> pelvis_pose_limiter_;
   std::shared_ptr<std::atomic_bool> ros_shutting_down_{

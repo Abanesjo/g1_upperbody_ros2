@@ -90,7 +90,6 @@
   <node pkg="g1_cbf" exec="g1_cbf_node" name="g1_cbf_node" output="screen">
     <param from="$(find-pkg-share g1_cbf)/config/params.yaml"/>
     <param name="urdf_path" value="$(var urdf_file)"/>
-    <param name="area_cbf" value="$(var area_cbf)"/>
     <!-- Until mimic mode or an external source publishes
          /upper_body_targets_unsafe, the CBF tracks the default pose so the
          barriers act. -->

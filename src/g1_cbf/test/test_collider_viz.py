@@ -1,7 +1,15 @@
 import numpy as np
 import pytest
+from builtin_interfaces.msg import Time
+from visualization_msgs.msg import Marker
 
-from g1_cbf.collider_viz import _closest_points_segments
+from g1_cbf.collider_viz import ColliderVisualizer, _closest_points_segments
+from g1_cbf.jax_kinematics import (
+    HALF_LENGTHS,
+    N_BODIES,
+    capsule_endpoints_np,
+    compute_sphere_counts,
+)
 
 
 def _closest_points_one_pair(a1, b1, a2, b2):
@@ -62,3 +70,61 @@ def test_closest_points_of_crossing_segments():
 
     assert p1[0] == pytest.approx([0.5, 0.0, 0.0])
     assert p2[0] == pytest.approx([0.5, 0.0, 2.0])
+
+
+def _robot_markers(geometry_type, pelvis_collider_radius=0.3):
+    """The /robot_colliders markers of a robot standing straight."""
+    viz = ColliderVisualizer.__new__(ColliderVisualizer)
+    viz.geometry_type = geometry_type
+    viz.sphere_interp = 0
+    viz.sphere_rg = 1.0
+    viz.pelvis_collider_radius = pelvis_collider_radius
+    viz.sphere_counts = compute_sphere_counts(0)
+    a_all, b_all, radii = capsule_endpoints_np(np.zeros(11))
+    if geometry_type == 'spheres':
+        msg = viz._build_spheres(Time(), a_all, b_all, radii)
+    else:
+        msg = viz._build_capsules(
+            Time(), a_all, b_all, radii, np.asarray(HALF_LENGTHS),
+        )
+    return [m for m in msg.markers if m.action == Marker.ADD], radii
+
+
+@pytest.mark.parametrize('geometry_type', ['capsules', 'spheres'])
+def test_pelvis_disc_is_drawn_last_at_the_pelvis_origin(geometry_type):
+    markers, _ = _robot_markers(geometry_type, pelvis_collider_radius=0.3)
+
+    disc = markers[-1]
+    assert disc.type == Marker.CYLINDER
+    assert disc.header.frame_id == 'pelvis'
+    assert disc.ns == 'colliders'
+    assert (
+        disc.pose.position.x, disc.pose.position.y, disc.pose.position.z,
+    ) == (0.0, 0.0, 0.0)
+    # Level in the pelvis frame: the cylinder axis is the frame's z axis.
+    assert disc.pose.orientation.w == 1.0
+    assert disc.scale.x == pytest.approx(0.6)
+    assert disc.scale.y == pytest.approx(0.6)
+    assert disc.scale.z < 0.05
+    assert len({m.id for m in markers}) == len(markers)
+
+
+def test_capsule_markers_are_the_robot_bodies_and_the_pelvis_disc():
+    markers, radii = _robot_markers('capsules')
+
+    # A shaft and two end spheres per body, then the disc; no other sphere.
+    assert len(markers) == 3 * N_BODIES + 1
+    spheres = [m for m in markers if m.type == Marker.SPHERE]
+    assert len(spheres) == 2 * N_BODIES
+    body_diameters = {round(2.0 * float(r), 6) for r in radii}
+    assert {round(m.scale.x, 6) for m in spheres} <= body_diameters
+
+
+def test_sphere_markers_are_the_robot_bodies_and_the_pelvis_disc():
+    markers, radii = _robot_markers('spheres')
+
+    assert [m.type for m in markers].count(Marker.CYLINDER) == 1
+    spheres = markers[:-1]
+    assert all(m.type == Marker.SPHERE for m in spheres)
+    body_diameters = {round(2.0 * float(r), 6) for r in radii}
+    assert {round(m.scale.x, 6) for m in spheres} <= body_diameters

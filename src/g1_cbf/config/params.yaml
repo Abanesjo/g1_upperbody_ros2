@@ -2,7 +2,7 @@ g1_cbf_node:
   ros__parameters:
     dt: 0.01
     internal_margin_phi: 0.08  # [m], minimum clearance margin for self-collision
-    external_margin_phi: 0.2  # [m], minimum clearance margin for human-robot collision
+    external_margin_phi: 0.5  # [m], minimum clearance margin for human-robot collision
     internal_gamma: 3.0        # CBF gain for self-collision
     external_gamma: 1.0        # CBF gain for human-robot collision
     K: 10.0           # proportional speed gain
@@ -34,10 +34,6 @@ g1_cbf_node:
     internal_activation_distance: 0.20
     internal_max_active_pairs: 48
     internal_always_keep_nearest: 12
-    area_cbf: true
-    head_circle_cbf_enabled: true
-    head_collider_radius: 0.1
-    world_circle_radius: 1.2
     world_frame: "world"
     pelvis_frame: "pelvis"
     human_timeout_sec: 0.5
@@ -46,16 +42,18 @@ g1_cbf_node:
     # QP cost per control: a larger weight makes that joint deviate less from
     # its nominal velocity. Keep them within about 0.01-100 so the 1e4
     # constraint-relaxation penalty still dominates.
+    # The joint values follow the inertia each joint moves (URDF, default
+    # pose, relative to the elbow), so the arms give way before the waist.
     qp_weights:
-      waist_yaw_joint: 1.0
-      waist_roll_joint: 1.0
-      waist_pitch_joint: 1.0
-      left_shoulder_pitch_joint: 1.0
-      left_shoulder_roll_joint: 1.0
+      waist_yaw_joint: 8.0
+      waist_roll_joint: 20.0
+      waist_pitch_joint: 15.0
+      left_shoulder_pitch_joint: 5.0
+      left_shoulder_roll_joint: 5.0
       left_shoulder_yaw_joint: 1.0
       left_elbow_joint: 1.0
-      right_shoulder_pitch_joint: 1.0
-      right_shoulder_roll_joint: 1.0
+      right_shoulder_pitch_joint: 5.0
+      right_shoulder_roll_joint: 5.0
       right_shoulder_yaw_joint: 1.0
       right_elbow_joint: 1.0
       # The base yaw rate, used only with base_yaw_cbf: 1 rad/s of base turn
@@ -64,14 +62,14 @@ g1_cbf_node:
       base_yaw: 1.0
     # Base yaw rate as a 12th QP control; set it together with base_yaw_cbf
     # of cmd_vel_cbf_node, which applies the result. The QP counts the yaw
-    # rate toward the human and workspace barriers, so the yaw control is
-    # left out of them while /cbf/yaw_rate_safe has no subscriber.
+    # rate toward the robot-human barriers, so the yaw control is left out
+    # of them while /cbf/yaw_rate_safe has no subscriber.
     base_yaw_cbf: false
     # false: the QP may start or reverse a turn within max_yaw_rate, so the
     # base turns away from a human by itself, also with a neutral stick, and
     # nothing turns it back. qp_weights.base_yaw sets how readily.
     # true: the QP may only slow the commanded turn, down to a stop.
-    base_yaw_slow_only: false
+    base_yaw_slow_only: true
     max_yaw_rate: 1.0          # [rad/s], the policy's trained yaw range
     # Older /cmd_vel gives a nominal yaw rate of 0. Must be above 0.
     yaw_cmd_timeout_sec: 0.2
@@ -120,7 +118,7 @@ workspace_cmd_vel_node:
     # behind, set mirror false.
     # mirror false: the robot copies the world displacement, the world
     # heading and the joint targets as they are.
-    mirror: true
+    mirror: false
     mimic_position_gain: 1.0      # robot metres per human metre
     mimic_kp_linear: 1.5
     mimic_kd_linear: 0.05
@@ -168,7 +166,10 @@ g1_cbf_viz_node:
     collision_geometry: "capsules"
     sphere_interpolation_level: 1
     sphere_radius_gain: 1.0
-    head_collider_radius: 0.15
+    # DRAWING ONLY: the radius of the disc RViz shows at the pelvis. The value
+    # that keeps humans away is pelvis_collider_radius in the
+    # cmd_vel_cbf_node section below; change both together.
+    pelvis_collider_radius: 0.5
     world_frame: "world"
     pelvis_frame: "pelvis"
     human_timeout_sec: 0.5
@@ -179,14 +180,25 @@ cmd_vel_cbf_node:
     dt: 0.02
     area_cbf: true
     cmd_vel_cbf_enabled: true
+    # The QP keeps the robot pelvis (TF world -> pelvis) inside the workspace
+    # circle and away from each human's pelvis, the lower end of their
+    # "torso" capsule on /human/colliders:
+    #   distance to the workspace centre <= world_circle_radius
+    #       - workspace_margin  (0.8 m here)
+    #   distance to a human's pelvis >= pelvis_collider_radius
+    #       + that torso capsule's radius + external_margin_phi
+    # both measured in the horizontal plane, both with external_gamma.
+    # pelvis_collider_radius and external_margin_phi act on the humans only,
+    # workspace_margin on the workspace circle only.
     external_margin_phi: 0.1
     external_gamma: 2.5
-    head_collider_radius: 0.3
+    # Also set in the g1_cbf_viz_node section above, for the drawn disc.
+    pelvis_collider_radius: 0.7
     world_circle_radius: 1.2
+    workspace_margin: 0.3
     cmd_vel_limits:  # the policy's trained range, as in g1_rl_deploy config.yaml
       lin_vel_x: [-0.5, 1.0]
       lin_vel_y: [-0.5, 0.5]
-    state_timeout_sec: 0.2
     human_timeout_sec: 0.5
     world_frame: "world"
     pelvis_frame: "pelvis"
@@ -197,7 +209,7 @@ cmd_vel_cbf_node:
     # Take angular.z from /cbf/yaw_rate_safe; set it together with
     # base_yaw_cbf of g1_cbf_node, which publishes it. Set in only one of the
     # two nodes it filters nothing.
-    base_yaw_cbf: false
+    base_yaw_cbf: true
     max_yaw_rate: 1.0           # [rad/s], clamp on the value taken over
     # Older values fall back to /cmd_vel's angular.z, unfiltered. Must be
     # above 0.

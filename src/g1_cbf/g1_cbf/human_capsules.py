@@ -1,10 +1,12 @@
-"""Validation and TF conversion for human capsule messages."""
+"""Validation, TF conversion and pelvis extraction for human capsules."""
 
 import numpy as np
 from rclpy.duration import Duration
 from rclpy.time import Time
 
 from g1_cbf_msg.msg import Capsule, CapsuleArray
+
+TORSO_CAPSULE_NAME = 'torso'
 
 
 def capsule_arrays(msg, target_frame, tf_buffer):
@@ -46,6 +48,70 @@ def capsule_arrays(msg, target_frame, tf_buffer):
             endpoints.reshape(-1, 3), transform,
         ).reshape(-1, 2, 3)
     return endpoints, radii
+
+
+def is_torso_capsule(name):
+    """Return whether a capsule name marks the trunk of one human.
+
+    Every producer of /human/colliders names the trunk capsule ``torso``.
+    Several humans in one message either repeat that name (the simulated
+    humans of g1_human) or prefix it with whose it is, as in
+    ``body7/torso`` and ``untracked0/torso`` (zedx_driver_ros2's
+    human_mapping).
+    """
+    name = str(name)
+    return name == TORSO_CAPSULE_NAME or name.endswith(
+        '/' + TORSO_CAPSULE_NAME
+    )
+
+
+def human_pelvis_circles(names, endpoints, radii):
+    """Return the pelvis XY and the torso radius of each human.
+
+    One human is one torso capsule (see is_torso_capsule). Its pelvis is the
+    lower of the capsule's two endpoints, the one with the smaller z, since
+    the producers disagree on whether the pelvis is endpoint a or b; when
+    both are at the same height it is endpoint a. For a human whose neck is
+    below their pelvis the result is therefore the neck.
+
+    Args:
+        names: the name of each capsule, in message order.
+        endpoints: (n, 2, 3) endpoints (a, b) in a frame whose z axis points
+            up, as capsule_arrays returns them for the world frame.
+        radii: (n,) capsule radii.
+
+    Returns:
+        pelvis_xy (h, 2) and torso_radii (h,), in message order. Both are
+        empty when no capsule is a torso.
+    """
+    endpoints = np.asarray(endpoints, dtype=np.float64).reshape(-1, 2, 3)
+    radii = np.asarray(radii, dtype=np.float64).reshape(-1)
+    if len(names) != len(radii) or len(endpoints) != len(radii):
+        raise ValueError('names, endpoints and radii must have one length')
+
+    torso = np.flatnonzero([is_torso_capsule(name) for name in names])
+    torso_endpoints = endpoints[torso]
+    lower = np.argmin(torso_endpoints[:, :, 2], axis=1)
+    pelvis_xy = torso_endpoints[np.arange(len(torso)), lower, :2]
+    return pelvis_xy, radii[torso]
+
+
+def pad_human_pelvis_circles(pelvis_xy, torso_radii, slot_count):
+    """Fit the humans of human_pelvis_circles into a fixed number of slots.
+
+    The base-velocity QP is compiled for ``slot_count`` human rows. Returns
+    points (slot_count, 2), radii (slot_count,), a boolean mask of the slots
+    in use and the number of humans that did not fit; the first
+    ``slot_count`` humans are the ones kept.
+    """
+    points = np.zeros((slot_count, 2), dtype=np.float64)
+    radii = np.zeros(slot_count, dtype=np.float64)
+    mask = np.zeros(slot_count, dtype=bool)
+    count = min(len(torso_radii), slot_count)
+    points[:count] = pelvis_xy[:count]
+    radii[:count] = torso_radii[:count]
+    mask[:count] = True
+    return points, radii, mask, len(torso_radii) - count
 
 
 def transform_capsule_array(msg, target_frame, tf_buffer):

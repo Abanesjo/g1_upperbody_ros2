@@ -480,14 +480,20 @@ class WorkspaceCmdVelNode(Node):
         self._mimic_reanchor_due = False
         if not self._planar_cbf_on():
             self.get_logger().warn(
-                'Mimic on without the workspace CBF: the base velocity is '
-                'not filtered against humans'
+                'Mimic on without the workspace CBF: the base stays still '
+                + (
+                    'and only the upper body is copied'
+                    if self._mimic_upper_body
+                    else 'and nothing is copied'
+                )
+                + ' until the workspace is enabled (button 3)'
             )
         return True
 
     def _planar_cbf_on(self):
         # cmd_vel_cbf_node passes the velocity through until the workspace
-        # is enabled, its human barriers included.
+        # is enabled, its human barriers included, so mimic moves the base
+        # only while this is true.
         return self._workspace_cbf_available and self._workspace_enabled
 
     def _now_sec(self):
@@ -525,8 +531,8 @@ class WorkspaceCmdVelNode(Node):
             self._set_authority(AUTHORITY_JOYSTICK)
         elif self._authority == AUTHORITY_MIMIC:
             self.get_logger().warn(
-                'Workspace CBF off during mimic: the base velocity is not '
-                'filtered against humans',
+                'Workspace CBF off during mimic: the base stays still until '
+                'it is enabled again',
                 throttle_duration_sec=5.0,
             )
 
@@ -693,6 +699,14 @@ class WorkspaceCmdVelNode(Node):
 
     def _mimic_command(self):
         cmd = Twist()
+        if not self._planar_cbf_on():
+            # Without the workspace nothing keeps the base away from humans,
+            # so mimic leaves the base where it is; the upper body is still
+            # forwarded. The human keeps moving meanwhile, so the position
+            # origins are taken again when the workspace comes on.
+            self._mimic_reanchor_due = True
+            self._reset_mimic_history()
+            return cmd
         human, human_reason = self._human_pose_in_world()
         pose, reason = self._lookup_world_pose()
         if human is None or pose is None:

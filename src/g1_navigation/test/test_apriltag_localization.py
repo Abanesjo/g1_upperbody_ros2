@@ -6,7 +6,7 @@ from geometry_msgs.msg import PoseStamped, TransformStamped
 import pytest
 from rclpy.duration import Duration
 from rclpy.time import Time
-from tf2_ros import TransformException
+from tf2_ros import LookupException, TransformException
 
 import g1_navigation.apriltag_localization as localization_module
 from g1_navigation.apriltag_localization import ApriltagLocalizationNode
@@ -133,6 +133,7 @@ class _NodeHarness:
     _publish_localization = ApriltagLocalizationNode._publish_localization
     _publish_diagnostic = ApriltagLocalizationNode._publish_diagnostic
     _reject = ApriltagLocalizationNode._reject
+    _reject_kinematics = ApriltagLocalizationNode._reject_kinematics
     _set_state = ApriltagLocalizationNode._set_state
 
     def __init__(self, results, now_nanoseconds=12_100_000_000):
@@ -168,6 +169,7 @@ class _NodeHarness:
         self._last_output_stamp_nanoseconds = None
         self._published_count = 0
         self._rejected_count = 0
+        self._robot_tf_missing = False
         self._state = 'waiting_for_tag'
         self._state_level = DiagnosticStatus.WARN
         self._state_message = 'waiting'
@@ -183,6 +185,9 @@ class _NodeHarness:
         return self._clock
 
     def _warn(self, message):
+        self.warnings.append(message)
+
+    def _warn_now(self, message):
         self.warnings.append(message)
 
 
@@ -459,6 +464,28 @@ def test_missing_joint_history_expires_fail_closed():
     assert node._state == 'stale'
     assert any('exact-time robot kinematics unavailable' in message
                for message in node.warnings)
+
+
+def test_absent_robot_tf_is_reported_once_until_it_returns():
+    missing = LookupException('"pelvis" does not exist')
+    node = _NodeHarness([missing] * 6 + [_kinematics()])
+    for _ in range(3):
+        node._clock.nanoseconds += 10_000_000
+        node._pose_callback(
+            _pose(stamp=divmod(node._clock.nanoseconds, 1_000_000_000)))
+        node._clock.nanoseconds += 210_000_000
+        node._drain_pending()
+
+    assert node._state == 'stale'
+    assert node._rejected_count == 3
+    assert len(node.warnings) == 1
+    assert 'No robot TF' in node.warnings[0]
+
+    node._clock.nanoseconds += 10_000_000
+    node._pose_callback(
+        _pose(stamp=divmod(node._clock.nanoseconds, 1_000_000_000)))
+    assert node._state == 'active'
+    assert not node._robot_tf_missing
 
 
 @pytest.mark.parametrize(

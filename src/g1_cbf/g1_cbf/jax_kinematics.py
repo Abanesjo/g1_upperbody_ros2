@@ -159,7 +159,7 @@ _T_L_WRIST_ROLL_TO_PITCH = jnp.array(_np_T(_I3, [0.038, 0.0, 0.0]))
 _T_L_WRIST_PITCH_TO_YAW = jnp.array(_np_T(_I3, [0.046, 0.0, 0.0]))
 _T_L_WRIST_YAW_TO_HAND_BASE = jnp.array(_np_T(
     _R_CAPSULE_Z_TO_ARM_X,
-    [0.15, 0.0, 0.0],
+    [0.1, 0.0, 0.0],
 ))
 
 # torso_link → right_shoulder_pitch_joint (q[7], axis=Y)
@@ -192,7 +192,7 @@ _T_R_WRIST_ROLL_TO_PITCH = jnp.array(_np_T(_I3, [0.038, 0.0, 0.0]))
 _T_R_WRIST_PITCH_TO_YAW = jnp.array(_np_T(_I3, [0.046, 0.0, 0.0]))
 _T_R_WRIST_YAW_TO_HAND_BASE = jnp.array(_np_T(
     _R_CAPSULE_Z_TO_ARM_X,
-    [0.15, 0.0, 0.0],
+    [0.1, 0.0, 0.0],
 ))
 
 # --- Leg chain joint origins ---
@@ -245,14 +245,16 @@ BODY_NAMES = [
 ]
 N_BODIES = len(BODY_NAMES)
 BODY_INDEX = {name: i for i, name in enumerate(BODY_NAMES)}
-HEAD_COLLIDER_BODY_INDEX = BODY_INDEX['torso']
+# The torso capsule gets its own margin and gain against human capsules
+# (external_torso_margin_phi and external_torso_gamma of G1CollisionCBFConfig).
+TORSO_BODY_INDEX = BODY_INDEX['torso']
 
 # (half_length, radius) per body
 HALF_LENGTHS = jnp.array([
-    0.33, 0.20, 0.20, 0.145, 0.145, 0.15, 0.15, 0.16, 0.16,
+    0.33, 0.20, 0.20, 0.145, 0.145, 0.15, 0.15, 0.1, 0.1,
 ])
 RADII = jnp.array([
-    0.1, 0.05, 0.05, 0.05, 0.05, 0.065, 0.065, 0.1, 0.1,
+    0.1, 0.05, 0.05, 0.05, 0.05, 0.065, 0.065, 0.065, 0.065,
 ])
 
 # Collision pairs as index tuples
@@ -506,7 +508,7 @@ def _joints_np_to_jnp(q_np, q_legs_np):
 
 
 # Run eagerly, the FK is dozens of separate JAX ops, about 14 ms per call on
-# this CPU; compiled, it takes about 0.04 ms. The numpy wrappers below are
+# this CPU; compiled, it takes about 0.04 ms. The numpy wrapper below is
 # called every tick by several nodes.
 _capsule_endpoints_jit = jax.jit(capsule_endpoints_all)
 
@@ -525,22 +527,6 @@ def capsule_endpoints_np(q_np, q_legs_np=None):
     """
     a, b = _capsule_endpoints_jit(*_joints_np_to_jnp(q_np, q_legs_np))
     return np.asarray(a), np.asarray(b), np.asarray(RADII)
-
-
-def head_sphere_center(q, q_legs=None):
-    """Return the head collider center in the pelvis frame."""
-    a_all, _ = capsule_endpoints_all(q, q_legs)
-    return a_all[HEAD_COLLIDER_BODY_INDEX]
-
-
-_head_sphere_center_jit = jax.jit(head_sphere_center)
-
-
-def head_sphere_center_np(q_np, q_legs_np=None):
-    """Numpy wrapper for the head collider center, compiled on first use."""
-    return np.asarray(
-        _head_sphere_center_jit(*_joints_np_to_jnp(q_np, q_legs_np))
-    )
 
 
 # ---------------------------------------------------------------------------

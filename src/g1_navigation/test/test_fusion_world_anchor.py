@@ -103,6 +103,16 @@ def test_anchor_recovers_world_to_fusion():
     assert tilt_deg(result[1]) == pytest.approx(0.0, abs=1.0e-6)
 
 
+def test_subject_axes_are_the_lens_optical_frame():
+    # zedx camera axes (forward, left, up) expressed in the Vicon subject.
+    rotation = anchor_module.SUBJECT_TO_CAMERA[1]
+    rotate = anchor_module.rotate_vector
+    assert anchor_module.SUBJECT_TO_CAMERA[0] == (0.0, 0.0, 0.0)
+    assert rotate(rotation, (1.0, 0.0, 0.0)) == pytest.approx((0.0, 0.0, 1.0))
+    assert rotate(rotation, (0.0, 1.0, 0.0)) == pytest.approx((-1.0, 0.0, 0.0))
+    assert rotate(rotation, (0.0, 0.0, 1.0)) == pytest.approx((0.0, -1.0, 0.0))
+
+
 def test_identity_mount_means_subject_is_the_optical_frame():
     world_to_optical = ((1.0, 2.0, 1.4), OPTICAL_IN_BODY)
     fusion_to_optical = ((0.0, 0.0, 1.4), OPTICAL_IN_BODY)

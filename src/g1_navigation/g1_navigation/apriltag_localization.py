@@ -27,7 +27,8 @@ from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile
 from rclpy.qos import ReliabilityPolicy
 from rclpy.time import Time
-from tf2_ros import Buffer, TransformBroadcaster, TransformException
+from tf2_ros import Buffer, ConnectivityException, LookupException
+from tf2_ros import TransformBroadcaster, TransformException
 from tf2_ros import TransformListener
 
 
@@ -515,6 +516,7 @@ class ApriltagLocalizationNode(Node):
         self._last_output_stamp_nanoseconds: Optional[int] = None
         self._published_count = 0
         self._rejected_count = 0
+        self._robot_tf_missing = False
         self._state = 'waiting_for_tag'
         self._state_level = DiagnosticStatus.WARN
         self._state_message = (
@@ -698,7 +700,15 @@ class ApriltagLocalizationNode(Node):
         if len(self._pending) >= self._queue_depth:
             self._pending.popleft()
             self._rejected_count += 1
-            self._warn('kinematic wait queue full; dropped oldest tag pose')
+            # While the head of the queue waits for kinematics, poses pile
+            # up behind it at the source rate; the kinematics warning
+            # already covers that.
+            if not (
+                self._robot_tf_missing
+                or self._state == 'waiting_for_kinematics'
+            ):
+                self._warn(
+                    'kinematic wait queue full; dropped oldest tag pose')
         self._pending.append(
             PendingPose(pose, source_stamp, now_nanoseconds)
         )
@@ -736,11 +746,7 @@ class ApriltagLocalizationNode(Node):
             except TransformException as exc:
                 if wait_age >= self._kinematic_wait_timeout_sec:
                     self._pending.popleft()
-                    self._reject(
-                        'exact-time robot kinematics unavailable after '
-                        f'{wait_age:.3f} s: {exc}',
-                        state='stale',
-                    )
+                    self._reject_kinematics(wait_age, exc)
                     continue
                 self._set_state(
                     'waiting_for_kinematics',
@@ -802,6 +808,7 @@ class ApriltagLocalizationNode(Node):
             pelvis_pose.header.stamp
         )
         self._published_count += 1
+        self._robot_tf_missing = False
         self._set_state(
             'active',
             DiagnosticStatus.OK,
@@ -822,6 +829,31 @@ class ApriltagLocalizationNode(Node):
         )
         self._set_state(state, level, message)
         self._warn(message)
+
+    def _reject_kinematics(self, wait_age: float, exc: Exception):
+        message = (
+            'exact-time robot kinematics unavailable after '
+            f'{wait_age:.3f} s: {exc}'
+        )
+        if not isinstance(exc, (LookupException, ConnectivityException)):
+            self._reject(message, state='stale')
+            return
+        # A frame is missing or the chain is broken: the robot's TF tree is
+        # not there, as when this launch runs without a bringup.  That is a
+        # standing condition, not an event, so it is reported once and then
+        # only in the diagnostics until a pose has been published again.
+        self._rejected_count += 1
+        self._set_state('stale', DiagnosticStatus.ERROR, message)
+        if self._robot_tf_missing:
+            return
+        self._robot_tf_missing = True
+        self._warn_now(
+            f'No robot TF {self._tag_mount_frame} <- {self._pelvis_frame} '
+            f'({exc}). {self._world_frame} -> {self._pelvis_frame} is not '
+            'published until it appears; it comes from the '
+            'robot_state_publisher of the bringup launches and '
+            '/joint_states. This warning is not repeated.'
+        )
 
     def _set_state(self, state: str, level: int, message: str):
         self._state = state
@@ -876,6 +908,9 @@ class ApriltagLocalizationNode(Node):
         ]
         message.status = [status]
         self._diagnostic_publisher.publish(message)
+
+    def _warn_now(self, message: str):
+        self.get_logger().warn(message)
 
     def _warn(self, message: str):
         self.get_logger().warn(

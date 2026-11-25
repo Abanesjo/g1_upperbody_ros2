@@ -100,7 +100,15 @@ def test_vicon_launch_localizes_pelvis_through_torso_mount():
     assert args['mount_parent_frame'] == 'torso_link'
     assert args['use_sim_time'] == 'false'
 
+    # localize_robot:=false leaves world -> pelvis to another source.
+    assert args['localize_robot'] == 'true'
+    localizer = next(
+        include for include in root.findall('include')
+        if include.attrib['file'].endswith('apriltag_localization.launch.xml'))
+    assert localizer.attrib['if'] == '$(var localize_robot)'
+
     static = root.find('node')
+    assert static.attrib['if'] == '$(var localize_robot)'
     assert static.attrib['exec'] == 'static_transform_publisher'
     assert static.attrib['args'].endswith(
         '--frame-id $(var mount_parent_frame) '
@@ -132,18 +140,12 @@ def test_vicon_launch_anchors_fusion_world_on_one_camera():
     root = ET.parse(VICON_LAUNCH).getroot()
     args = _arguments(root)
     assert args['zed_anchor'] == 'true'
-    # Our Vicon subjects are named after the wrong cameras: the subject
-    # zed_10026981 is on camera 10025986 (zed_right).
-    assert args['zed_camera_pose_topic'] == '/vicon/zed_10026981/zed_10026981'
-    assert args['zed_camera_frame'] == 'zed_right_left_camera_optical_frame'
+    # The Vicon subject zed_mini is on the one camera that zedx's
+    # zed_mini.launch.xml names zed_mini.
+    assert args['zed_camera_pose_topic'] == '/vicon/zed_mini/zed_mini'
+    assert args['zed_camera_frame'] == 'zed_mini_left_camera_optical_frame'
     assert args['fusion_frame'] == 'fusion_world'
-    mount = ('x', 'y', 'z', 'roll', 'pitch', 'yaw')
-    # Optical subject axes -> zedx's x-forward, z-up camera frame.
-    assert {name: args[f'zed_mount_{name}'] for name in mount} == {
-        'x': '0.0', 'y': '0.0', 'z': '0.0',
-        'roll': '1.5707963267948966', 'pitch': '-1.5707963267948966',
-        'yaw': '0.0',
-    }
+    assert not [name for name in args if name.startswith('zed_mount_')]
 
     groups = [
         group for group in root.findall('group')
@@ -163,17 +165,13 @@ def test_vicon_launch_anchors_fusion_world_on_one_camera():
         'name': 'fusion_world_anchor_node',
         'output': 'screen',
     }
-    expected = {
+    assert _parameters(node) == {
         'camera_pose_topic': '$(var zed_camera_pose_topic)',
         'world_frame': '$(var world_frame)',
         'fusion_frame': '$(var fusion_frame)',
         'camera_frame': '$(var zed_camera_frame)',
         'use_sim_time': '$(var use_sim_time)',
     }
-    expected.update({
-        f'mount_{name}': f'$(var zed_mount_{name})' for name in mount
-    })
-    assert _parameters(node) == expected
 
 
 def test_anchor_executable_is_installable_and_thin():
@@ -218,6 +216,8 @@ def test_odom_simulation_keeps_its_independent_world_base_pelvis_tree():
     assert relay_params == {
         'network_interface': '$(var network_interface)',
         'domain_id': '$(var domain_id)',
+        # Without simulation time the relay stamps the pose in wall time.
+        'wall_time_stamps': '$(not $(var use_sim_time))',
         'use_sim_time': 'false',
     }
     args = {
@@ -233,6 +233,20 @@ def test_odom_simulation_keeps_its_independent_world_base_pelvis_tree():
     }
     assert ('base_footprint', 'pelvis') in static_frames
     assert ('mid360_link', 'livox_frame') in static_frames
+
+    # A hand-set world -> fusion_world for real ZED humans, with the node
+    # that draws their skeletons; it can be switched off.
+    assert args['fusion_world_dummy'] == 'true'
+    # The camera pose the Vicon anchor measured on 2026-11-16, with z
+    # lowered until the skeleton's feet stand on the simulated floor.
+    assert [args[f'fusion_world_{axis}'] for axis in ('x', 'y', 'z', 'yaw')
+            ] == ['1.135', '3.709', '1.15', '-1.5886']
+    dummy = root.find('group')
+    assert dummy.attrib['if'] == '$(var fusion_world_dummy)'
+    assert [node.attrib['exec'] for node in dummy.findall('node')] == [
+        'static_transform_publisher', 'skeleton_viz_node']
+    assert dummy.find('node').attrib['args'].endswith(
+        '--frame-id world --child-frame-id $(var fusion_frame)')
     assert 'tag_frame' not in ODOM_LAUNCH.read_text()
 
     node_source = ODOM_NODE.read_text()

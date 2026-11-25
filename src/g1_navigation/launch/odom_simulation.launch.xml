@@ -1,15 +1,45 @@
 <?xml version="1.0"?>
 <launch>
+    <!-- The clock of the session, which has to be the bringup's too.
+         true: /pose/pelvis and world -> pelvis carry simulation time, and
+         the bringup needs use_sim_time:=true. false: they carry wall time,
+         for a bringup on its default use_sim_time:=false, as when a real
+         camera's humans share the world with the simulated robot. -->
     <arg name="use_sim_time" default="true"/>
     <arg name="network_interface" default="lo" description="Network interface unitree_sdk2 uses to reach unitree_mujoco (its config.yaml interface)"/>
     <arg name="domain_id" default="0" description="DDS domain of unitree_mujoco (its config.yaml domain_id)"/>
 
+    <!-- Real humans from zedx_driver_ros2 next to the simulated robot. Their
+         skeletons and /human/colliders are in fusion_world, which nothing
+         here can measure, so this places it in world by hand: a stand-in
+         for the Vicon anchor of vicon.launch.xml. With zedx's
+         zed_mini.launch.xml fusion_world is at the camera's left lens,
+         levelled, x along the camera's heading, so fusion_world_* is the
+         camera's pose in world. The x, y and yaw defaults are what the
+         Vicon anchor measured for our ZED Mini on 2026-11-16 (yaw -91.02
+         deg); they are wrong once the camera has moved. fusion_world_z is
+         not the lens height (1.702 m): it is lowered so that the skeleton's
+         feet stand on the simulated floor, because this camera puts the
+         ankles only 1.0 to 1.1 m below the lens. Raise or lower it if the
+         human floats or sinks. Also draws the skeletons as
+         /human/skeleton_markers. Set false when something else publishes
+         world -> fusion_world, as vicon.launch.xml localize_robot:=false
+         does. -->
+    <arg name="fusion_world_dummy" default="true" description="Publish a hand-set static world -> fusion_world and draw the ZED skeletons"/>
+    <arg name="fusion_frame" default="fusion_world"/>
+    <arg name="fusion_world_x" default="1.135"/>
+    <arg name="fusion_world_y" default="3.709"/>
+    <arg name="fusion_world_z" default="1.15"/>
+    <arg name="fusion_world_yaw" default="-1.5886"/>
+
     <!-- unitree_mujoco's rt/clock and rt/pose/pelvis -> /clock and /pose/pelvis.
          It is the source of /clock, so it never runs on simulation time. Start
-         this launch before a bringup with use_sim_time:=true. -->
+         this launch before a bringup with use_sim_time:=true. /clock is
+         published in both modes; nodes on wall time ignore it. -->
     <node pkg="g1_bridge" exec="sim_relay_node" name="sim_relay_node" output="screen">
         <param name="network_interface" value="$(var network_interface)"/>
         <param name="domain_id" value="$(var domain_id)"/>
+        <param name="wall_time_stamps" value="$(not $(var use_sim_time))"/>
         <param name="use_sim_time" value="false"/>
     </node>
 
@@ -27,6 +57,18 @@
         args="--x 0 --y 0 --z 0 --roll 3.141592653589793 --pitch 0 --yaw 0 --frame-id mid360_link --child-frame-id livox_frame">
         <param name="use_sim_time" value="$(var use_sim_time)"/>
     </node>
+
+    <group if="$(var fusion_world_dummy)">
+        <node pkg="tf2_ros" exec="static_transform_publisher" name="world_to_fusion_world_dummy"
+            args="--x $(var fusion_world_x) --y $(var fusion_world_y) --z $(var fusion_world_z) --roll 0 --pitch 0 --yaw $(var fusion_world_yaw) --frame-id world --child-frame-id $(var fusion_frame)">
+            <param name="use_sim_time" value="$(var use_sim_time)"/>
+        </node>
+
+        <node pkg="g1_human" exec="skeleton_viz_node"
+            name="skeleton_viz_node" output="screen">
+            <param name="use_sim_time" value="$(var use_sim_time)"/>
+        </node>
+    </group>
 
     <!-- <include file="$(find-pkg-share foxglove_bridge)/launch/foxglove_bridge_launch.xml"/> -->
 </launch>

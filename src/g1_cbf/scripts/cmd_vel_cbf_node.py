@@ -1,5 +1,13 @@
 #!/usr/bin/env python3
-"""CBF safety filter for planar base velocity commands."""
+"""CBF safety filter for planar base velocity commands.
+
+/cmd_vel -> /cmd_vel_safe. While the workspace is enabled, a QP over the
+body-frame linear velocity keeps the robot pelvis, taken from the TF
+world -> pelvis, inside the workspace circle and away from the pelvis of
+every human on /human/colliders, all in the horizontal plane (see
+G1CmdVelCBFConfig). The robot's joints play no part: arms and torso are the
+upper-body CBF's job (g1_cbf_node).
+"""
 
 import gc
 import time as _time
@@ -19,21 +27,16 @@ from rclpy.qos import (
     QoSProfile,
     ReliabilityPolicy,
 )
-from sensor_msgs.msg import JointState
 from std_msgs.msg import Float64
 from tf2_ros import TransformException
 
-from g1_cbf.cbf_config import G1CmdVelCBFConfig
+from g1_cbf.cbf_config import G1CmdVelCBFConfig, N_HUMAN_PELVIS_SLOTS
 from g1_cbf.human_capsules import (
     capsule_arrays,
     human_data_is_fresh,
     human_data_time,
-)
-from g1_cbf.jax_kinematics import (
-    CONTROLLED_JOINTS,
-    LEG_JOINTS,
-    N_HUMAN_CAPSULES,
-    head_sphere_center_np,
+    human_pelvis_circles,
+    pad_human_pelvis_circles,
 )
 from g1_cbf.tf_pose import (
     TfPoseLookup,
@@ -45,7 +48,6 @@ from g1_cbf_msg.msg import CapsuleArray, WorkspaceState
 
 WORLD_FRAME = 'world'
 PELVIS_FRAME = 'pelvis'
-N_HUMAN_ENDPOINT_SPHERES = 2 * N_HUMAN_CAPSULES
 
 
 class CmdVelCBFNode(Node):
@@ -57,11 +59,13 @@ class CmdVelCBFNode(Node):
         self.declare_parameter('cmd_vel_cbf_enabled', True)
         self.declare_parameter('external_gamma', 5.0)
         self.declare_parameter('external_margin_phi', 0.001)
-        self.declare_parameter('head_collider_radius', 0.3)
+        self.declare_parameter('workspace_margin', 0.4)
+        # Radius of the horizontal disc around the pelvis that the QP keeps
+        # inside the workspace circle and clear of every human's torso.
+        self.declare_parameter('pelvis_collider_radius', 0.3)
         self.declare_parameter('world_circle_radius', 3.0)
         self.declare_parameter('cmd_vel_limits.lin_vel_x', [-1.0, 2.0])
         self.declare_parameter('cmd_vel_limits.lin_vel_y', [-1.0, 1.0])
-        self.declare_parameter('state_timeout_sec', 0.2)
         self.declare_parameter('human_timeout_sec', 0.5)
         self.declare_parameter('world_frame', WORLD_FRAME)
         self.declare_parameter('pelvis_frame', PELVIS_FRAME)
@@ -79,11 +83,14 @@ class CmdVelCBFNode(Node):
         self._external_gamma = float(
             self.get_parameter('external_gamma').value
         )
+        self._workspace_margin = float(
+            self.get_parameter('workspace_margin').value
+        )
         self._external_margin_phi = float(
             self.get_parameter('external_margin_phi').value
         )
-        self._head_collider_radius = float(
-            self.get_parameter('head_collider_radius').value
+        self._pelvis_collider_radius = float(
+            self.get_parameter('pelvis_collider_radius').value
         )
         self._world_circle_radius = float(
             self.get_parameter('world_circle_radius').value
@@ -93,9 +100,6 @@ class CmdVelCBFNode(Node):
         )
         self._lin_vel_y_limits = self._read_limit(
             'cmd_vel_limits.lin_vel_y'
-        )
-        self._state_timeout_sec = float(
-            self.get_parameter('state_timeout_sec').value
         )
         self._human_timeout_sec = float(
             self.get_parameter('human_timeout_sec').value
@@ -131,8 +135,9 @@ class CmdVelCBFNode(Node):
             'cmd_vel CBF params: '
             f'dt={self._dt}, gamma={self._external_gamma}, '
             f'margin={self._external_margin_phi}, '
+            f'workspace_margin={self._workspace_margin}, '
             f'world_circle_radius={self._world_circle_radius}, '
-            f'head_collider_radius={self._head_collider_radius}, '
+            f'pelvis_collider_radius={self._pelvis_collider_radius}, '
             f'area_cbf={self._area_cbf}, '
             f'lin_vel_x={self._lin_vel_x_limits}, '
             f'lin_vel_y={self._lin_vel_y_limits}, '
@@ -144,12 +149,9 @@ class CmdVelCBFNode(Node):
         self._latest_cmd = Twist()
         self._pelvis_position = None
         self._pelvis_quat = None
-        self._q_ctrl = None
-        self._q_legs = None
-        self._last_joint_time = None
-        self._human_endpoint_points_xy = None
-        self._human_endpoint_radii = None
-        self._human_endpoint_mask = None
+        self._human_pelvis_xy = None
+        self._human_torso_radii = None
+        self._human_mask = None
         self._last_human_time = None
         self._yaw_rate_safe = None
         self._yaw_rate_safe_time = None
@@ -172,9 +174,6 @@ class CmdVelCBFNode(Node):
             depth=1,
         )
         self.create_subscription(Twist, '/cmd_vel', self._cmd_vel_cb, qos)
-        self.create_subscription(
-            JointState, '/joint_states', self._joint_states_cb, qos,
-        )
         self.create_subscription(
             CapsuleArray, '/human/colliders', self._human_colliders_cb, qos,
         )
@@ -209,16 +208,19 @@ class CmdVelCBFNode(Node):
             raise ValueError('external_gamma must be positive')
         if self._external_margin_phi < 0.0:
             raise ValueError('external_margin_phi must be non-negative')
-        if self._head_collider_radius <= 0.0:
-            raise ValueError('head_collider_radius must be positive')
+        if not 0.0 <= self._workspace_margin < self._world_circle_radius:
+            raise ValueError(
+                'workspace_margin must be non-negative and below '
+                'world_circle_radius'
+            )
+        if self._pelvis_collider_radius <= 0.0:
+            raise ValueError('pelvis_collider_radius must be positive')
         if self._world_circle_radius <= 0.0:
             raise ValueError('world_circle_radius must be positive')
         if self._lin_vel_x_limits[0] > self._lin_vel_x_limits[1]:
             raise ValueError('cmd_vel_limits.lin_vel_x min must be <= max')
         if self._lin_vel_y_limits[0] > self._lin_vel_y_limits[1]:
             raise ValueError('cmd_vel_limits.lin_vel_y min must be <= max')
-        if self._state_timeout_sec < 0.0:
-            raise ValueError('state_timeout_sec must be non-negative')
         if self._human_timeout_sec < 0.0:
             raise ValueError('human_timeout_sec must be non-negative')
         if self._tf_stale_timeout_sec < 0.0:
@@ -229,8 +231,8 @@ class CmdVelCBFNode(Node):
             raise ValueError('solver_tol must be positive')
         if not np.isfinite(self._max_yaw_rate) or self._max_yaw_rate <= 0.0:
             raise ValueError('max_yaw_rate must be finite and positive')
-        # Zero is rejected, not read as "no timeout" like state_timeout_sec:
-        # an old yaw rate must never stay in use.
+        # Zero is rejected, not read as "no timeout" like human_timeout_sec
+        # and tf_stale_timeout_sec: an old yaw rate must never stay in use.
         if (
             not np.isfinite(self._yaw_rate_timeout_sec)
             or self._yaw_rate_timeout_sec <= 0.0
@@ -246,6 +248,7 @@ class CmdVelCBFNode(Node):
         config = G1CmdVelCBFConfig(
             external_gamma=self._external_gamma,
             external_margin_phi=self._external_margin_phi,
+            workspace_margin=self._workspace_margin,
             lin_vel_x_limits=self._lin_vel_x_limits,
             lin_vel_y_limits=self._lin_vel_y_limits,
             solver_tol=self._solver_tol,
@@ -275,15 +278,11 @@ class CmdVelCBFNode(Node):
             jnp.array([0.0, 0.0, 0.0, 1.0]),
             jnp.zeros(2),
             jnp.array(self._world_circle_radius, dtype=jnp.float64),
-            jnp.array(self._head_collider_radius, dtype=jnp.float64),
+            jnp.array(self._pelvis_collider_radius, dtype=jnp.float64),
             jnp.array(True),
-            jnp.zeros((N_HUMAN_ENDPOINT_SPHERES, 2), dtype=jnp.float64),
-            jnp.zeros(N_HUMAN_ENDPOINT_SPHERES, dtype=jnp.float64),
-            jnp.zeros(N_HUMAN_ENDPOINT_SPHERES, dtype=bool),
-        )
-        # Compile the head FK now, not on the first filtered tick.
-        head_sphere_center_np(
-            np.zeros(len(CONTROLLED_JOINTS)), np.zeros(len(LEG_JOINTS)),
+            jnp.zeros((N_HUMAN_PELVIS_SLOTS, 2), dtype=jnp.float64),
+            jnp.zeros(N_HUMAN_PELVIS_SLOTS, dtype=jnp.float64),
+            jnp.zeros(N_HUMAN_PELVIS_SLOTS, dtype=bool),
         )
         self.get_logger().info(
             f'cmd_vel CBF ready - JIT compiled in '
@@ -308,32 +307,6 @@ class CmdVelCBFNode(Node):
             int(msg.generation),
         )
 
-    def _joint_states_cb(self, msg: JointState):
-        name_to_pos = {
-            name: msg.position[i]
-            for i, name in enumerate(msg.name)
-            if i < len(msg.position)
-        }
-        required = list(CONTROLLED_JOINTS) + list(LEG_JOINTS)
-        missing = [name for name in required if name not in name_to_pos]
-        if missing:
-            self.get_logger().warn(
-                'Required joints missing from /joint_states; cmd_vel CBF '
-                f'state not updated. First missing joint: {missing[0]}',
-                throttle_duration_sec=2.0,
-            )
-            return
-
-        self._q_ctrl = np.array(
-            [name_to_pos[name] for name in CONTROLLED_JOINTS],
-            dtype=np.float64,
-        )
-        self._q_legs = np.array(
-            [name_to_pos[name] for name in LEG_JOINTS],
-            dtype=np.float64,
-        )
-        self._last_joint_time = self.get_clock().now()
-
     def _human_colliders_cb(self, msg: CapsuleArray):
         try:
             endpoints, capsule_radii = capsule_arrays(
@@ -351,35 +324,41 @@ class CmdVelCBFNode(Node):
             return
 
         if not len(capsule_radii):
-            self._clear_human_endpoints()
+            self._clear_humans()
             self._last_human_time = human_data_time(
                 msg.header.stamp,
                 self.get_clock().now(),
             )
             return
 
-        if len(capsule_radii) > N_HUMAN_CAPSULES:
+        pelvis_xy, torso_radii = human_pelvis_circles(
+            [capsule.name for capsule in msg.capsules],
+            endpoints,
+            capsule_radii,
+        )
+        if not len(torso_radii):
             self.get_logger().warn(
-                f'/human/colliders has {len(capsule_radii)} capsules; '
-                f'using the first {N_HUMAN_CAPSULES} (N_HUMAN_CAPSULES)',
+                f'/human/colliders has {len(capsule_radii)} capsules but '
+                "none named 'torso' or '<id>/torso', which is where a "
+                "human's pelvis is read from; the base velocity is not "
+                'kept away from these humans',
                 throttle_duration_sec=2.0,
             )
-        points_xy = np.zeros(
-            (N_HUMAN_ENDPOINT_SPHERES, 2),
-            dtype=np.float64,
+        (
+            self._human_pelvis_xy,
+            self._human_torso_radii,
+            self._human_mask,
+            dropped,
+        ) = pad_human_pelvis_circles(
+            pelvis_xy, torso_radii, N_HUMAN_PELVIS_SLOTS,
         )
-        radii = np.zeros(N_HUMAN_ENDPOINT_SPHERES, dtype=np.float64)
-        mask = np.zeros(N_HUMAN_ENDPOINT_SPHERES, dtype=bool)
-
-        # Endpoint a of capsule i goes in slot 2i, endpoint b in slot 2i + 1.
-        count = min(len(capsule_radii), N_HUMAN_CAPSULES)
-        points_xy[:2 * count] = endpoints[:count, :, :2].reshape(-1, 2)
-        radii[:2 * count] = np.repeat(capsule_radii[:count], 2)
-        mask[:2 * count] = True
-
-        self._human_endpoint_points_xy = points_xy
-        self._human_endpoint_radii = radii
-        self._human_endpoint_mask = mask
+        if dropped:
+            self.get_logger().warn(
+                f'/human/colliders has {len(torso_radii)} humans (torso '
+                'capsules); the base velocity is kept away from the first '
+                f'{N_HUMAN_PELVIS_SLOTS} only (N_HUMAN_PELVIS_SLOTS)',
+                throttle_duration_sec=2.0,
+            )
         self._last_human_time = human_data_time(
             msg.header.stamp,
             self.get_clock().now(),
@@ -462,9 +441,6 @@ class CmdVelCBFNode(Node):
         self._pelvis_position = pose.position
         self._pelvis_quat = pose.quat
 
-        if self._q_ctrl is None or self._q_legs is None:
-            return False, '/joint_states has not been received'
-        now = self.get_clock().now()
         if self._tf_stale_timeout_sec > 0.0:
             pose_age = self._tf_pose_lookup.age_sec(pose)
             if pose_age is not None and pose_age > self._tf_stale_timeout_sec:
@@ -473,36 +449,22 @@ class CmdVelCBFNode(Node):
                     f'TF {self._tf_pose_lookup.describe()} stale by '
                     f'{pose_age:.3f}s',
                 )
-
-        if self._state_timeout_sec == 0.0:
-            return True, ''
-
-        joint_age = (
-            now - self._last_joint_time
-        ).nanoseconds * 1e-9
-        if joint_age > self._state_timeout_sec:
-            return False, f'/joint_states stale by {joint_age:.3f}s'
         return True, ''
 
     def _filter_planar_velocity(self, u_des_np, workspace_center_xy):
-        head_xy = self._head_xy_world()
-        (
-            human_endpoint_points_xy,
-            human_endpoint_radii,
-            human_endpoint_mask,
-        ) = self._human_endpoint_args()
+        human_pelvis_xy, human_torso_radii, human_mask = self._human_args()
         try:
             safe_jnp = self.cbf.safety_filter(
-                jnp.array(head_xy, dtype=jnp.float64),
+                jnp.array(self._pelvis_position[:2], dtype=jnp.float64),
                 jnp.array(u_des_np, dtype=jnp.float64),
                 jnp.array(self._pelvis_quat, dtype=jnp.float64),
                 jnp.array(workspace_center_xy, dtype=jnp.float64),
                 jnp.array(self._world_circle_radius, dtype=jnp.float64),
-                jnp.array(self._head_collider_radius, dtype=jnp.float64),
+                jnp.array(self._pelvis_collider_radius, dtype=jnp.float64),
                 jnp.array(True),
-                jnp.array(human_endpoint_points_xy, dtype=jnp.float64),
-                jnp.array(human_endpoint_radii, dtype=jnp.float64),
-                jnp.array(human_endpoint_mask, dtype=bool),
+                jnp.array(human_pelvis_xy, dtype=jnp.float64),
+                jnp.array(human_torso_radii, dtype=jnp.float64),
+                jnp.array(human_mask, dtype=bool),
             )
             safe = np.asarray(safe_jnp, dtype=np.float64)
         except Exception as exc:
@@ -520,24 +482,17 @@ class CmdVelCBFNode(Node):
             return np.zeros(2, dtype=np.float64)
         return safe
 
-    def _head_xy_world(self):
-        head_pelvis = head_sphere_center_np(self._q_ctrl, self._q_legs)
-        head_world = (
-            self._pelvis_position
-            + self._quat_rotate_np(self._pelvis_quat, head_pelvis)
-        )
-        return head_world[:2]
-
-    def _human_endpoint_args(self):
+    def _human_args(self):
+        """Human slots for this tick; all masked out without fresh humans."""
         disabled = (
-            np.zeros((N_HUMAN_ENDPOINT_SPHERES, 2), dtype=np.float64),
-            np.zeros(N_HUMAN_ENDPOINT_SPHERES, dtype=np.float64),
-            np.zeros(N_HUMAN_ENDPOINT_SPHERES, dtype=bool),
+            np.zeros((N_HUMAN_PELVIS_SLOTS, 2), dtype=np.float64),
+            np.zeros(N_HUMAN_PELVIS_SLOTS, dtype=np.float64),
+            np.zeros(N_HUMAN_PELVIS_SLOTS, dtype=bool),
         )
         if (
-            self._human_endpoint_points_xy is None
-            or self._human_endpoint_radii is None
-            or self._human_endpoint_mask is None
+            self._human_pelvis_xy is None
+            or self._human_torso_radii is None
+            or self._human_mask is None
         ):
             return disabled
 
@@ -552,21 +507,21 @@ class CmdVelCBFNode(Node):
             ).nanoseconds * 1e-9
             self.get_logger().warn(
                 f'/human/colliders stale by {age:.3f}s; '
-                'head-vs-human cmd_vel CBF disabled for this tick',
+                'pelvis-vs-human cmd_vel CBF disabled for this tick',
                 throttle_duration_sec=2.0,
             )
             return disabled
 
         return (
-            self._human_endpoint_points_xy,
-            self._human_endpoint_radii,
-            self._human_endpoint_mask,
+            self._human_pelvis_xy,
+            self._human_torso_radii,
+            self._human_mask,
         )
 
-    def _clear_human_endpoints(self):
-        self._human_endpoint_points_xy = None
-        self._human_endpoint_radii = None
-        self._human_endpoint_mask = None
+    def _clear_humans(self):
+        self._human_pelvis_xy = None
+        self._human_torso_radii = None
+        self._human_mask = None
 
     def _clip_planar_velocity(self, u_np):
         return np.array([
@@ -581,18 +536,6 @@ class CmdVelCBFNode(Node):
                 self._lin_vel_y_limits[1],
             ),
         ], dtype=np.float64)
-
-    @staticmethod
-    def _quat_rotate_np(quat_xyzw, vec):
-        quat_xyzw = np.asarray(quat_xyzw, dtype=np.float64)
-        norm = np.linalg.norm(quat_xyzw)
-        if norm < 1e-9:
-            return np.asarray(vec, dtype=np.float64)
-        quat_xyzw = quat_xyzw / norm
-        q_vec = quat_xyzw[:3]
-        q_w = quat_xyzw[3]
-        t = 2.0 * np.cross(q_vec, vec)
-        return vec + q_w * t + np.cross(q_vec, t)
 
 
 def main(args=None):

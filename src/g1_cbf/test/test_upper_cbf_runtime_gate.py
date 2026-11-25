@@ -6,7 +6,7 @@ from types import MethodType, SimpleNamespace
 import numpy as np
 import pytest
 from g1_cbf import jax_kinematics, tf_pose
-from g1_cbf_msg.msg import Capsule, CapsuleArray, WorkspaceState
+from g1_cbf_msg.msg import Capsule, CapsuleArray
 from geometry_msgs.msg import Twist
 from rclpy.time import Time
 from std_msgs.msg import Bool
@@ -39,6 +39,15 @@ class _Logger:
 
     def warn(self, message, **_kwargs):
         self.messages.append(message)
+
+
+def _world_human():
+    """One human capsule as _human_cb stores it: endpoints in world."""
+    return {
+        'a': np.array([1.0, 0.0, 0.0]),
+        'b': np.array([1.0, 0.0, 1.0]),
+        'radius': 0.2,
+    }
 
 
 def test_disabled_tick_bypasses_qp_and_follows_measured_joints():
@@ -95,12 +104,11 @@ def test_required_missing_localization_holds_before_filter_or_qp():
         q_cbf_target=np.full_like(measured, 0.6),
         _cbf_enabled=True,
         _base_yaw_cbf=False,
-        _workspace_state=(np.zeros(2), True, 1),
         cmd_pub=command_pub,
         active_pairs_pub=active_pairs_pub,
         get_clock=lambda: SimpleNamespace(now=lambda: Time(seconds=12.0)),
-        _active_human_capsules=lambda: [],
-        _needs_pelvis_pose=lambda _humans, _workspace: True,
+        # A human to avoid is what makes world -> pelvis required.
+        _active_human_capsules=lambda: [_world_human()],
         _lookup_pelvis_pose=lambda: None,
     )
     node._publish_empty_active_pairs = MethodType(
@@ -407,7 +415,12 @@ def test_external_disabled_tick_keeps_internal_cbf_and_solver_active():
     class FakeCBF:
         def safety_filter(self, *args):
             calls['solver'] += 1
-            assert not np.asarray(args[6]).any()
+            (
+                _z, _u_des, _q_legs, _human_caps, _pair_indices, pair_mask,
+                _internal_indices, internal_mask,
+            ) = args
+            assert not np.asarray(pair_mask).any()
+            assert np.asarray(internal_mask).all()
             return _MODULE.jnp.zeros(joint_count, dtype=_MODULE.jnp.float64)
 
     def pack_humans(pelvis_pose, humans):
@@ -454,7 +467,6 @@ def test_external_disabled_tick_keeps_internal_cbf_and_solver_active():
         _external_enabled=False,
         _base_yaw_cbf=False,
         _human_capsules=cached_humans,
-        _workspace_state=(np.zeros(2), False, 0),
         cbf=FakeCBF(),
         cmd_pub=command_pub,
         get_parameter=lambda name: SimpleNamespace(value=parameters[name]),
@@ -462,23 +474,12 @@ def test_external_disabled_tick_keeps_internal_cbf_and_solver_active():
         _current_human_capsules=lambda: pytest.fail(
             'disabled external CBF inspected the human cache'
         ),
-        _needs_pelvis_pose=lambda humans, _workspace: bool(humans),
         _lookup_pelvis_pose=lambda: pytest.fail(
             'empty active humans unexpectedly requested pelvis TF'
         ),
         _pack_human_capsules=pack_humans,
         _select_active_external_pairs=select_external,
         _select_active_internal_pairs=select_internal,
-        _head_circle_args=lambda _pose, _workspace: (
-            _MODULE.jnp.zeros(3, dtype=_MODULE.jnp.float64),
-            _MODULE.jnp.array(
-                [0.0, 0.0, 0.0, 1.0], dtype=_MODULE.jnp.float64,
-            ),
-            _MODULE.jnp.zeros(2, dtype=_MODULE.jnp.float64),
-            _MODULE.jnp.array(3.0, dtype=_MODULE.jnp.float64),
-            _MODULE.jnp.array(0.3, dtype=_MODULE.jnp.float64),
-            _MODULE.jnp.array(False, dtype=bool),
-        ),
         _publish_active_pairs=lambda *_args: None,
     )
     node._active_human_capsules = MethodType(
@@ -526,14 +527,12 @@ def _targetless_tick_node(default_pose_without_targets):
         _cbf_enabled=True,
         _base_yaw_cbf=False,
         _default_pose_logged=False,
-        _workspace_state=(np.zeros(2), False, 0),
         cbf=FakeCBF(),
         cmd_pub=command_pub,
         get_parameter=lambda name: SimpleNamespace(value=parameters[name]),
         get_clock=lambda: SimpleNamespace(now=lambda: Time(seconds=7.0)),
         get_logger=lambda: logger,
         _active_human_capsules=lambda: [],
-        _needs_pelvis_pose=lambda humans, _workspace: bool(humans),
         _pack_human_capsules=lambda _pose, _humans: (
             _MODULE.jnp.zeros(
                 (_MODULE.N_HUMAN_CAPSULES, 7), dtype=_MODULE.jnp.float64,
@@ -549,16 +548,6 @@ def _targetless_tick_node(default_pose_without_targets):
             _MODULE.jnp.zeros((1, 4), dtype=_MODULE.jnp.int32),
             _MODULE.jnp.ones(1, dtype=bool),
             _MODULE.jnp.zeros(1, dtype=_MODULE.jnp.float64),
-        ),
-        _head_circle_args=lambda _pose, _workspace: (
-            _MODULE.jnp.zeros(3, dtype=_MODULE.jnp.float64),
-            _MODULE.jnp.array(
-                [0.0, 0.0, 0.0, 1.0], dtype=_MODULE.jnp.float64,
-            ),
-            _MODULE.jnp.zeros(2, dtype=_MODULE.jnp.float64),
-            _MODULE.jnp.array(3.0, dtype=_MODULE.jnp.float64),
-            _MODULE.jnp.array(0.3, dtype=_MODULE.jnp.float64),
-            _MODULE.jnp.array(False, dtype=bool),
         ),
         _publish_active_pairs=lambda *_args: None,
     )
@@ -692,78 +681,148 @@ def test_active_pairs_message_lists_the_active_prefix():
     assert list(msg.internal_clearance) == [0.125]
 
 
-def test_workspace_state_does_not_disable_upper_cbf():
-    node = SimpleNamespace(
-        _cbf_enabled=True,
-        _workspace_state=(np.zeros(2), True, 0),
-        get_parameter=lambda _name: SimpleNamespace(value=True),
+def _gated_tick_node(external_enabled, human_age_sec, pose):
+    """A node in control whose tick runs the real human and pose gating.
+
+    The clock reads 7.0 s. human_age_sec is the age of the cached
+    /human/colliders sample, or None when none was received. The QP and the
+    pair selectors are faked.
+    """
+    node, solver_u_des, command_pub, logger = _targetless_tick_node(True)
+    lookups = []
+    human_masks = []
+    select_external = node._select_active_external_pairs
+
+    def lookup_pelvis_pose():
+        lookups.append(True)
+        return pose
+
+    def recording_select_external(z, q_legs, human_caps, human_mask):
+        human_masks.append(np.asarray(human_mask))
+        return select_external(z, q_legs, human_caps, human_mask)
+
+    node.q_ctrl = np.linspace(-0.2, 0.2, len(_MODULE.CONTROLLED_JOINTS))
+    node._external_enabled = external_enabled
+    node._human_capsules = [] if human_age_sec is None else [_world_human()]
+    node._last_human_time = (
+        None if human_age_sec is None else Time(seconds=7.0 - human_age_sec)
     )
-    state = WorkspaceState()
-    state.transform.translation.x = 2.0
-    state.transform.translation.y = -1.0
-    state.enabled = False
-    state.generation = 3
+    node._human_timeout_sec = 0.5
+    node._lookup_pelvis_pose = lookup_pelvis_pose
+    node._select_active_external_pairs = recording_select_external
+    node.active_pairs_pub = _Publisher()
+    for name in (
+        '_active_human_capsules',
+        '_current_human_capsules',
+        '_pack_human_capsules',
+        '_world_to_pelvis',
+        '_publish_empty_active_pairs',
+        '_publish_disabled_command',
+        '_publish_localization_hold_command',
+    ):
+        setattr(node, name, MethodType(getattr(_MODULE.G1CBFNode, name), node))
+    node._quat_rotate_np = _MODULE.G1CBFNode._quat_rotate_np
+    node._quat_conjugate_np = _MODULE.G1CBFNode._quat_conjugate_np
+    return node, solver_u_des, command_pub, logger, lookups, human_masks
 
-    _MODULE.G1CBFNode._workspace_state_cb(node, state)
-    args = _MODULE.G1CBFNode._head_circle_args(
-        node,
-        None,
-        node._workspace_state,
+
+_PELVIS_POSE = SimpleNamespace(
+    position=np.array([0.5, -0.25, 0.8]),
+    quat=np.array([0.0, 0.0, 0.0, 1.0]),
+)
+
+
+@pytest.mark.parametrize(
+    ('external_enabled', 'human_age_sec', 'pose'),
+    [
+        (False, 0.1, _PELVIS_POSE),
+        (False, 0.1, None),
+        (True, None, None),
+        (True, 1.0, None),
+    ],
+    ids=[
+        'external-off', 'external-off-without-pose', 'no-colliders',
+        'stale-colliders',
+    ],
+)
+def test_tick_without_humans_to_avoid_needs_no_pelvis_pose(
+        external_enabled, human_age_sec, pose):
+    # Self-collision is all that is left, and it does not depend on where
+    # the robot stands: the QP runs with or without world -> pelvis. The
+    # workspace circle is cmd_vel_cbf_node's constraint, so this node keeps
+    # no workspace state that could make the pose required.
+    node, solver_u_des, command_pub, logger, lookups, human_masks = (
+        _gated_tick_node(external_enabled, human_age_sec, pose)
     )
 
-    assert node._cbf_enabled
-    assert np.asarray(args[2]) == pytest.approx([2.0, -1.0])
-    assert not bool(np.asarray(args[-1]))
+    _MODULE.G1CBFNode._tick(node)
+
+    assert lookups == []
+    assert len(solver_u_des) == 1
+    assert len(human_masks) == 1
+    assert not human_masks[0].any()
+    assert len(command_pub.messages) == 1
+    stale_warnings = [m for m in logger.messages if 'stale by' in m]
+    assert len(stale_warnings) == (1 if human_age_sec == 1.0 else 0)
 
 
-def test_workspace_head_circle_remains_enabled_when_external_cbf_is_disabled():
-    pelvis_pose = SimpleNamespace(
-        position=np.array([1.0, -2.0, 0.8]),
-        quat=np.array([0.0, 0.0, 0.0, 1.0]),
+def test_tick_with_fresh_humans_solves_with_them_in_the_pelvis_frame():
+    node, solver_u_des, command_pub, _logger, lookups, human_masks = (
+        _gated_tick_node(True, 0.1, _PELVIS_POSE)
     )
-    parameters = {
-        'area_cbf': True,
-        'head_circle_cbf_enabled': True,
-        'world_circle_radius': 3.0,
-        'head_collider_radius': 0.3,
-    }
-    node = SimpleNamespace(
-        _external_enabled=False,
-        get_parameter=lambda name: SimpleNamespace(value=parameters[name]),
+    packed = []
+    pack = node._pack_human_capsules
+
+    def recording_pack(pelvis_pose, humans):
+        packed.append(pack(pelvis_pose, humans))
+        return packed[-1]
+
+    node._pack_human_capsules = recording_pack
+
+    _MODULE.G1CBFNode._tick(node)
+
+    assert lookups == [True]
+    assert len(solver_u_des) == 1
+    assert np.flatnonzero(human_masks[0]).tolist() == [0]
+    human = _world_human()
+    np.testing.assert_allclose(
+        packed[0][0][0],
+        np.concatenate([
+            human['a'] - _PELVIS_POSE.position,
+            human['b'] - _PELVIS_POSE.position,
+            [human['radius']],
+        ]),
     )
+    assert len(command_pub.messages) == 1
 
-    args = _MODULE.G1CBFNode._head_circle_args(
-        node,
-        pelvis_pose,
-        (np.array([0.5, -0.25]), True, 4),
+
+@pytest.mark.parametrize('base_yaw_cbf', [False, True])
+def test_tick_with_fresh_humans_and_no_pelvis_pose_holds_the_measured_joints(
+        base_yaw_cbf):
+    node, solver_u_des, command_pub, _logger, lookups, human_masks = (
+        _gated_tick_node(True, 0.1, None)
     )
+    node._base_yaw_cbf = base_yaw_cbf
+    node.yaw_rate_pub = _Publisher()
+    node.q_cbf_target = np.full_like(node.q_ctrl, 0.6)
+    node.q_des_filtered = np.full_like(node.q_ctrl, 0.7)
 
-    assert not node._external_enabled
-    assert np.asarray(args[2]) == pytest.approx([0.5, -0.25])
-    assert bool(np.asarray(args[-1]))
+    _MODULE.G1CBFNode._tick(node)
 
-
-def test_upper_area_barrier_is_translation_invariant():
-    config = _MODULE.G1CollisionCBFConfig.__new__(
-        _MODULE.G1CollisionCBFConfig
+    # Neither the pair selection nor the QP ran.
+    assert lookups == [True]
+    assert solver_u_des == []
+    assert human_masks == []
+    assert node.q_cbf_target == pytest.approx(node.q_ctrl)
+    assert node.q_des_filtered is None
+    assert len(command_pub.messages) == 1
+    command = command_pub.messages[0]
+    assert command.position == pytest.approx(node.q_ctrl)
+    assert command.velocity == pytest.approx(np.zeros_like(node.q_ctrl))
+    # With the base yaw in the QP, the hold stops the turn as well.
+    assert [msg.data for msg in node.yaw_rate_pub.messages] == (
+        [0.0] if base_yaw_cbf else []
     )
-    config.external_margin_phi = 0.1
-    identity = _MODULE.jnp.array([0.0, 0.0, 0.0, 1.0])
-
-    def barrier(pelvis_xy, center_xy):
-        return config._head_circle_barrier(
-            _MODULE.jnp.array([0.2, -0.1, 0.8]),
-            _MODULE.jnp.array([pelvis_xy[0], pelvis_xy[1], 1.0]),
-            identity,
-            _MODULE.jnp.array(center_xy),
-            _MODULE.jnp.array(3.0),
-            _MODULE.jnp.array(0.3),
-            _MODULE.jnp.array(True),
-        )
-
-    original = barrier([1.0, 2.0], [0.5, 1.5])
-    shifted = barrier([4.0, -2.0], [3.5, -2.5])
-    assert float(shifted) == pytest.approx(float(original))
 
 
 # ----------------------------------------------------------------------
@@ -778,8 +837,8 @@ def _base_yaw_tick_node(solver_output):
 
     class FakeCBF:
         def safety_filter(self, z, u_des, yaw_limits, *args):
-            # The 12 barrier arguments follow, as without the yaw control.
-            assert len(args) == 12
+            # The 6 barrier arguments follow, as without the yaw control.
+            assert len(args) == 6
             solver_calls.append(
                 (np.asarray(z), np.asarray(u_des), np.asarray(yaw_limits))
             )
@@ -935,13 +994,11 @@ def test_base_yaw_rate_without_a_qp_solve(cbf_enabled, expected_yaw):
         q_cbf_target=None,
         _cbf_enabled=cbf_enabled,
         _base_yaw_cbf=True,
-        _workspace_state=(np.zeros(2), True, 1),
         cmd_pub=command_pub,
         yaw_rate_pub=yaw_rate_pub,
         active_pairs_pub=_Publisher(),
         get_clock=lambda: SimpleNamespace(now=lambda: Time(seconds=12.0)),
-        _active_human_capsules=lambda: [],
-        _needs_pelvis_pose=lambda _humans, _workspace: True,
+        _active_human_capsules=lambda: [_world_human()],
         _lookup_pelvis_pose=lambda: None,
     )
     for name in (
@@ -1037,8 +1094,6 @@ def _hand_scenario(side):
         np.array([[jax_kinematics.BODY_INDEX[hand], 0]], dtype=np.int32),
         np.array([True]),
         jnp.zeros((1, 4), dtype=jnp.int32), jnp.zeros(1, dtype=bool),
-        np.zeros(3), np.array([0.0, 0.0, 0.0, 1.0]), np.zeros(2),
-        np.array(3.0), np.array(0.3), np.array(False),
     )
     return z, args
 
@@ -1118,6 +1173,63 @@ def test_heavier_joint_moves_less_in_the_weighted_qp(weighted_filter):
     np.testing.assert_array_equal(G[cbf.num_cbf:], limit_rows)
     np.testing.assert_array_equal(
         h[cbf.num_cbf:], np.concatenate([cbf.u_max, -np.asarray(cbf.u_min)]),
+    )
+
+
+def test_tick_hands_the_real_qp_its_barrier_arguments(weighted_filter):
+    # The tick passes the barrier arguments positionally. With the compiled
+    # QP in place of a fake, a human next to the left hand has to come out
+    # as the solve of that scene, which it only does when every argument
+    # lands in its place in G1CollisionCBFConfig.h_1.
+    jnp = _MODULE.jnp
+    joint_count = len(_MODULE.CONTROLLED_JOINTS)
+    _cbf, safety_filter = weighted_filter
+    z, barrier_args = _hand_scenario(1.0)
+    _q_legs, capsules_pelvis, pair_indices, pair_mask = barrier_args[:4]
+    # The same capsule as /human/colliders delivers it: in world, with the
+    # pelvis away from the origin and turned.
+    yaw = 0.5
+    pose = SimpleNamespace(
+        position=np.array([2.0, -1.0, 0.8]),
+        quat=np.array([0.0, 0.0, math.sin(0.5 * yaw), math.cos(0.5 * yaw)]),
+    )
+
+    def to_world(point_pelvis):
+        return pose.position + _MODULE.G1CBFNode._quat_rotate_np(
+            pose.quat, point_pelvis,
+        )
+
+    node, _u_des, command_pub, _logger, lookups, _masks = _gated_tick_node(
+        True, 0.1, pose,
+    )
+    node._human_capsules = [{
+        'a': to_world(capsules_pelvis[0, :3]),
+        'b': to_world(capsules_pelvis[0, 3:6]),
+        'radius': capsules_pelvis[0, 6],
+    }]
+    node.cbf = SimpleNamespace(safety_filter=safety_filter)
+    node.q_ctrl = z
+    # Already at the target, so the nominal velocity is zero.
+    node.q_des_latest = z.copy()
+    node._select_active_external_pairs = lambda *_args: (
+        pair_indices, pair_mask, np.zeros(1),
+    )
+    node._select_active_internal_pairs = lambda *_args: (
+        jnp.zeros((1, 4), dtype=jnp.int32),
+        jnp.zeros(1, dtype=bool),
+        jnp.full(1, jnp.inf, dtype=jnp.float64),
+    )
+
+    _MODULE.G1CBFNode._tick(node)
+
+    expected = np.asarray(
+        safety_filter(z, np.zeros(joint_count), *barrier_args)
+    )
+    assert lookups == [True]
+    assert np.abs(expected).max() > 0.1
+    assert len(command_pub.messages) == 1
+    np.testing.assert_allclose(
+        command_pub.messages[0].velocity, expected, atol=1e-4,
     )
 
 

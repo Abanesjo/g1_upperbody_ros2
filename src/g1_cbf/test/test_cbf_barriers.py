@@ -1,4 +1,5 @@
 import copy
+import inspect
 
 import jax
 import jax.numpy as jnp
@@ -12,12 +13,12 @@ from g1_cbf.jax_kinematics import (
     BODY_INDEX,
     COLLISION_PAIR_INDICES,
     CONTROLLED_JOINT_DEFAULTS,
-    HEAD_COLLIDER_BODY_INDEX,
     N_CONTROLLED_JOINTS,
     N_HUMAN_CAPSULES,
     N_LEG_JOINTS,
     N_SELF_PAIRS,
     RADII,
+    TORSO_BODY_INDEX,
     capsule_endpoints_all,
     compute_human_sphere_counts,
 )
@@ -53,7 +54,7 @@ def _scenario(seed):
         np.array(EXTERNAL_ROBOT_BODY_INDICES), PAIR_SLOTS,
     )
     # The torso pair uses external_torso_margin_phi instead.
-    robot_bodies[0] = HEAD_COLLIDER_BODY_INDEX
+    robot_bodies[0] = TORSO_BODY_INDEX
     pair_indices = np.column_stack([
         robot_bodies, rng.integers(0, N_HUMAN_CAPSULES, PAIR_SLOTS),
     ]).astype(np.int32)
@@ -76,7 +77,7 @@ def _per_pair_barriers(config, z, q_legs, human_capsules, pair_indices,
     for (i, j), active in zip(pair_indices.tolist(), pair_mask.tolist()):
         margin = (
             config.external_torso_margin_phi
-            if i == HEAD_COLLIDER_BODY_INDEX
+            if i == TORSO_BODY_INDEX
             else config.external_margin_phi
         )
         phi = config._capsule_barrier(
@@ -87,6 +88,15 @@ def _per_pair_barriers(config, z, q_legs, human_capsules, pair_indices,
         )
         barriers.append(phi if active else jnp.array(1.0))
     return jnp.stack(barriers)
+
+
+def _barrier_args(q_legs, human_capsules, pair_indices, pair_mask):
+    """The arguments of h_1 after the state, for capsule mode."""
+    return (
+        q_legs, jnp.asarray(human_capsules),
+        jnp.asarray(pair_indices), jnp.asarray(pair_mask),
+        jnp.zeros((1, 4), dtype=jnp.int32), jnp.zeros(1, dtype=bool),
+    )
 
 
 CONFIG_ARGS = dict(
@@ -107,22 +117,10 @@ def test_vectorized_capsule_barriers_match_the_per_pair_loop(
         plain_config, seed):
     config = plain_config
     z, q_legs, human_capsules, pair_indices, pair_mask = _scenario(seed)
-    head_args = (
-        jnp.array([0.1, -0.2, 0.8]),
-        jnp.array([0.0, 0.0, np.sin(0.2), np.cos(0.2)]),
-        jnp.array([0.3, 0.1]),
-        jnp.array(1.5),
-        jnp.array(0.1),
-        jnp.array(True),
-    )
+    args = _barrier_args(q_legs, human_capsules, pair_indices, pair_mask)
 
     def barriers(zz):
-        return config.h_1(
-            zz, q_legs, human_capsules,
-            jnp.array(pair_indices), jnp.array(pair_mask),
-            jnp.zeros((1, 4), dtype=jnp.int32), jnp.zeros(1, dtype=bool),
-            *head_args,
-        )
+        return config.h_1(zz, *args)
 
     def per_pair(zz):
         return _per_pair_barriers(
@@ -130,17 +128,84 @@ def test_vectorized_capsule_barriers_match_the_per_pair_loop(
         )
 
     h = barriers(z)
-    assert h.shape == (len(COLLISION_PAIR_INDICES) + PAIR_SLOTS + 1,)
-    np.testing.assert_allclose(h[:-1], per_pair(z), rtol=1e-9, atol=1e-12)
-    a, _ = capsule_endpoints_all(z, q_legs)
-    head = config._head_circle_barrier(
-        a[HEAD_COLLIDER_BODY_INDEX], *head_args,
-    )
-    np.testing.assert_allclose(h[-1], head, rtol=1e-9, atol=1e-12)
+    assert h.shape == (len(COLLISION_PAIR_INDICES) + PAIR_SLOTS,)
+    np.testing.assert_allclose(h, per_pair(z), rtol=1e-9, atol=1e-12)
     np.testing.assert_allclose(
-        jax.jacfwd(barriers)(z)[:-1], jax.jacfwd(per_pair)(z),
+        jax.jacfwd(barriers)(z), jax.jacfwd(per_pair)(z),
         rtol=1e-9, atol=1e-12,
     )
+
+
+# ----------------------------------------------------------------------
+# Shape of the QP: self-collision rows, then one row per external slot
+# ----------------------------------------------------------------------
+
+def test_barrier_rows_are_the_self_pairs_and_the_external_slots(plain_config):
+    config = plain_config
+    z, q_legs, human_capsules, pair_indices, pair_mask = _scenario(0)
+    args = _barrier_args(q_legs, human_capsules, pair_indices, pair_mask)
+    rows = N_SELF_PAIRS + PAIR_SLOTS
+
+    assert config.num_internal_barriers == N_SELF_PAIRS
+    assert config.num_external_barriers == PAIR_SLOTS
+    # cbfpy takes the row count from h_1 evaluated on the dummy init_args.
+    assert config.num_cbf == rows
+    assert config.h_1(z, *args).shape == (rows,)
+    assert config.alpha_gains.shape == (rows,)
+    assert config.alpha(jnp.ones(rows), *args).shape == (rows,)
+    # Nothing but the pairs: with every slot masked out, the rows after the
+    # self-collision ones are the masked value.
+    masked = config.h_1(z, *_barrier_args(
+        q_legs, human_capsules, pair_indices, np.zeros(PAIR_SLOTS, dtype=bool),
+    ))
+    np.testing.assert_array_equal(masked[N_SELF_PAIRS:], 1.0)
+    np.testing.assert_array_equal(
+        masked[:N_SELF_PAIRS], config.h_1(z, *args)[:N_SELF_PAIRS],
+    )
+
+
+def test_barrier_arguments_are_the_legs_the_humans_and_the_pair_selection(
+        plain_config):
+    # The node passes these positionally, in this order, to the warm-up call
+    # and on every tick; the dummy init_args of the config follow it too.
+    barrier_arguments = [
+        'q_legs', 'human_capsules', 'active_pair_indices',
+        'active_pair_mask', 'active_internal_indices',
+        'active_internal_mask',
+    ]
+
+    h_1 = inspect.signature(G1CollisionCBFConfig.h_1).parameters
+    alpha = inspect.signature(G1CollisionCBFConfig.alpha).parameters
+    assert list(h_1) == ['self', 'z'] + barrier_arguments + ['kwargs']
+    assert list(alpha) == ['self', 'h'] + barrier_arguments + ['kwargs']
+    assert [np.shape(arg) for arg in plain_config.init_args] == [
+        (N_LEG_JOINTS,), (N_HUMAN_CAPSULES, 7), (PAIR_SLOTS, 2),
+        (PAIR_SLOTS,), (1, 4), (1,),
+    ]
+
+
+def test_torso_pairs_get_their_own_gain_and_the_other_rows_do_not(
+        plain_config):
+    # A copy with other gains evaluates alpha as a config built with them,
+    # without paying for a second construction.
+    config = copy.copy(plain_config)
+    config.internal_gamma = 3.0
+    config.external_gamma = 2.0
+    config.external_torso_gamma = 0.25
+    _z, q_legs, human_capsules, pair_indices, pair_mask = _scenario(0)
+    args = _barrier_args(q_legs, human_capsules, pair_indices, pair_mask)
+
+    gains = np.asarray(
+        config.alpha(jnp.ones(N_SELF_PAIRS + PAIR_SLOTS), *args)
+    )
+
+    np.testing.assert_array_equal(gains[:N_SELF_PAIRS], 3.0)
+    np.testing.assert_array_equal(
+        gains[N_SELF_PAIRS:],
+        np.where(pair_indices[:, 0] == TORSO_BODY_INDEX, 0.25, 2.0),
+    )
+    assert (pair_indices[:, 0] == TORSO_BODY_INDEX).any()
+    assert (pair_indices[:, 0] != TORSO_BODY_INDEX).any()
 
 
 SPHERE_CONFIG_ARGS = dict(
@@ -167,6 +232,24 @@ def test_sphere_counts_repeat_one_human_for_every_human(sphere_config):
     assert config.max_human_spheres == max(one_human)
 
 
+def test_sphere_mode_rows_are_the_internal_and_external_sphere_pairs(
+        sphere_config):
+    config = sphere_config
+    external_rows = (
+        SPHERE_CONFIG_ARGS['external_pair_slots']
+        * config.max_robot_spheres * config.max_human_spheres
+    )
+
+    assert config.num_internal_barriers == (
+        SPHERE_CONFIG_ARGS['internal_pair_slots']
+    )
+    assert config.num_external_barriers == external_rows
+    assert config.num_cbf == (
+        config.num_internal_barriers + config.num_external_barriers
+    )
+    assert config.alpha_gains.shape == (config.num_cbf,)
+
+
 # ----------------------------------------------------------------------
 # Cost weights and the base yaw as a 12th control
 # ----------------------------------------------------------------------
@@ -176,10 +259,6 @@ YAW_WEIGHTS = np.array(
     [1.0, 2.0, 0.5, 4.0, 1.0, 3.0, 0.25, 1.0, 8.0, 1.0, 2.0, 5.0],
 )
 MAX_YAW_RATE = 0.7
-# A pelvis that is tilted as well as turned, away from the workspace centre.
-PELVIS_POSITION = np.array([0.1, -0.2, 0.8])
-PELVIS_QUAT = np.array([0.05, -0.08, 0.2, 0.97])
-PELVIS_QUAT = PELVIS_QUAT / np.linalg.norm(PELVIS_QUAT)
 
 
 @pytest.fixture(scope='module')
@@ -189,19 +268,6 @@ def yaw_config():
         cost_weights=YAW_WEIGHTS,
         base_yaw_control=True,
         max_yaw_rate=MAX_YAW_RATE,
-    )
-
-
-def _barrier_args(q_legs, human_capsules, pair_indices, pair_mask,
-                  pelvis_quat=PELVIS_QUAT):
-    """The arguments of h_1 after the state, with the head circle on."""
-    return (
-        q_legs, jnp.asarray(human_capsules),
-        jnp.asarray(pair_indices), jnp.asarray(pair_mask),
-        jnp.zeros((1, 4), dtype=jnp.int32), jnp.zeros(1, dtype=bool),
-        jnp.asarray(PELVIS_POSITION), jnp.asarray(pelvis_quat),
-        jnp.array([0.3, 0.1]), jnp.array(1.5), jnp.array(0.1),
-        jnp.array(True),
     )
 
 
@@ -216,18 +282,6 @@ def _turn_humans(human_capsules, angle):
     turned[:, :3] = turned[:, :3] @ _rot_z(angle).T
     turned[:, 3:6] = turned[:, 3:6] @ _rot_z(angle).T
     return turned
-
-
-def _turn_pelvis(quat_xyzw, angle):
-    """quat * Rz(angle): the pelvis turned about its own z axis."""
-    x, y, z, w = quat_xyzw
-    sz, cz = np.sin(0.5 * angle), np.cos(0.5 * angle)
-    return np.array([
-        x * cz + y * sz,
-        y * cz - x * sz,
-        z * cz + w * sz,
-        w * cz - z * sz,
-    ])
 
 
 def test_cost_weights_scale_the_qp_objective(yaw_config):
@@ -317,15 +371,15 @@ def test_base_yaw_adds_a_twelfth_state_and_control(plain_config, yaw_config):
     assert yaw_config.num_cbf == plain_config.num_cbf
 
 
-def test_base_yaw_state_equals_turning_the_pelvis(plain_config, yaw_config):
+def test_base_yaw_state_equals_turning_the_humans_back(
+        plain_config, yaw_config):
     z, q_legs, human_capsules, pair_indices, pair_mask = _scenario(1)
     psi = 0.3
 
     # Turning the base by psi leaves the robot where it is in the pelvis
-    # frame, turns the humans by -psi in it and turns the pelvis in world.
+    # frame and turns the humans by -psi in it.
     expected = plain_config.h_1(z, *_barrier_args(
         q_legs, _turn_humans(human_capsules, -psi), pair_indices, pair_mask,
-        _turn_pelvis(PELVIS_QUAT, psi),
     ))
     args = _barrier_args(q_legs, human_capsules, pair_indices, pair_mask)
     h = yaw_config.h_1(jnp.append(z, psi), *args)
@@ -366,10 +420,11 @@ def test_base_yaw_gradient_acts_on_humans_and_not_on_self_collision(
         yaw_config, jnp.append(z, 0.0), yaw_direction,
     )
 
+    # The yaw moves the one active robot-human row and no other row: not
+    # the self-collision rows, and not the masked slots that end the vector.
+    assert d_psi.shape == (N_SELF_PAIRS + PAIR_SLOTS,)
     np.testing.assert_array_equal(d_psi[:N_SELF_PAIRS], 0.0)
-    np.testing.assert_array_equal(
-        d_psi[arm_row + 1:arm_row + PAIR_SLOTS], 0.0,
-    )
+    np.testing.assert_array_equal(d_psi[arm_row + 1:], 0.0)
     assert abs(d_psi[arm_row]) > 1e-3
     # The yaw leaves the joint sensitivities as they are without it.
     joint_direction = np.linspace(-1.0, 1.0, N_CONTROLLED_JOINTS)
@@ -393,19 +448,23 @@ def test_base_yaw_gradient_acts_on_humans_and_not_on_self_collision(
     clearance_rate = (turned_back[arm_row] - unturned[arm_row]) / eps
     assert np.sign(clearance_rate) == np.sign(d_psi[arm_row])
     assert d_psi[arm_row] == pytest.approx(clearance_rate, rel=1e-2)
-    # The head circle depends on the yaw through the pelvis heading only.
-    np.testing.assert_allclose(turned_back[-1], unturned[-1])
-    head_rate = (
-        np.asarray(plain_config.h_1(z, *_barrier_args(
-            q_legs, human_capsules, pair_indices, pair_mask,
-            _turn_pelvis(PELVIS_QUAT, eps),
-        )))[-1] - unturned[-1]
-    ) / eps
-    assert abs(d_psi[-1]) > 1e-4
-    assert d_psi[-1] == pytest.approx(head_rate, rel=1e-2)
 
 
-def test_base_yaw_state_equals_turning_the_pelvis_in_sphere_mode(
+def test_base_yaw_has_no_say_without_an_active_human_pair(yaw_config):
+    z, q_legs, human_capsules, pair_indices, _mask = _scenario(2)
+    args = _barrier_args(
+        q_legs, human_capsules, pair_indices,
+        np.zeros(PAIR_SLOTS, dtype=bool),
+    )
+
+    yaw_column = np.asarray(
+        jax.jacfwd(lambda zz: yaw_config.h_1(zz, *args))(jnp.append(z, 0.0))
+    )[:, YAW_INDEX]
+
+    np.testing.assert_array_equal(yaw_column, 0.0)
+
+
+def test_base_yaw_state_equals_turning_the_humans_back_in_sphere_mode(
         sphere_config):
     plain = sphere_config
     # A copy with the flag set evaluates the same barriers as a config built
@@ -414,7 +473,7 @@ def test_base_yaw_state_equals_turning_the_pelvis_in_sphere_mode(
     with_yaw.base_yaw_control = True
     z, q_legs, human_capsules, _pairs, _mask = _scenario(3)
     pair_indices = np.array(
-        [[BODY_INDEX['left_arm'], 4], [HEAD_COLLIDER_BODY_INDEX, 9]],
+        [[BODY_INDEX['left_arm'], 4], [TORSO_BODY_INDEX, 9]],
         dtype=np.int32,
     )
     pair_mask = np.array([True, True])
@@ -424,16 +483,13 @@ def test_base_yaw_state_equals_turning_the_pelvis_in_sphere_mode(
     )
     psi = -0.25
 
-    def barriers(config, state, humans, pelvis_quat):
-        args = _barrier_args(
-            q_legs, humans, pair_indices, pair_mask, pelvis_quat,
-        )
-        return np.asarray(config.h_1(state, *args[:4], *internal, *args[6:]))
+    def barriers(config, state, humans):
+        args = _barrier_args(q_legs, humans, pair_indices, pair_mask)
+        return np.asarray(config.h_1(state, *args[:4], *internal))
 
-    h = barriers(with_yaw, jnp.append(z, psi), human_capsules, PELVIS_QUAT)
-    expected = barriers(
-        plain, z, _turn_humans(human_capsules, -psi),
-        _turn_pelvis(PELVIS_QUAT, psi),
-    )
+    h = barriers(with_yaw, jnp.append(z, psi), human_capsules)
+    expected = barriers(plain, z, _turn_humans(human_capsules, -psi))
 
+    assert h.shape == (plain.num_cbf,)
     np.testing.assert_allclose(h, expected, rtol=1e-9, atol=1e-12)
+    assert np.max(np.abs(h - barriers(plain, z, human_capsules))) > 1e-3

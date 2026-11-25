@@ -27,6 +27,13 @@
     <arg name="mount_pitch" default="0.0"/>
     <arg name="mount_yaw" default="0.0"/>
     <arg name="use_sim_time" default="false"/>
+    <!-- false: leave world -> pelvis to another source and only place the
+         ZED fusion frame, as with the simulated robot of
+         odom_simulation.launch.xml and real humans. The real robot may then
+         stand in the Vicon volume without moving the simulated one. That
+         launch then needs fusion_world_dummy:=false, or two nodes publish
+         world -> fusion_world. -->
+    <arg name="localize_robot" default="true" description="Publish world -> pelvis from the robot's Vicon subject"/>
 
     <!-- ZED fusion frame. zedx_driver_ros2 publishes skeletons and
          /human/colliders in fusion_world, with static TFs
@@ -36,34 +43,20 @@
            world <- fusion_world = (world <- subject) (subject <- camera)
                                    (fusion_world <- camera)^-1
          A frame has one parent, so the camera frames stay under
-         fusion_world. When calibration/zedm/calibration.json was generated
-         from these Vicon poses, the result is close to identity.
+         fusion_world. zedx's zed_mini.launch.xml runs one ZED Mini without
+         a calibration file: fusion_world is then at the camera's left lens,
+         levelled by the camera's IMU, so the whole placement in the room,
+         heading included, comes from this Vicon subject.
 
          zed_camera_pose_topic: the Vicon subject on the camera named by
-         zed_camera_frame. Replace it with your own subject's topic. In our
-         Vicon Tracker the subjects are named after the wrong cameras: the
-         subject zed_10026981 is on camera 10025986 (zed_right) and
-         zed_10025986 is on camera 10026981 (zed_left). To anchor on the other
-         camera here: zed_camera_pose_topic:=/vicon/zed_10025986/zed_10025986
-         zed_camera_frame:=zed_left_left_camera_optical_frame
-
-         zed_mount_*: pose of the zedx camera frame in the Vicon subject
-         frame (static_transform_publisher roll/pitch/yaw). Our subjects'
-         origins and axes are the left lens optical frame (z forward, x right,
-         y down). Despite its name, zedx's <camera>_left_camera_optical_frame
-         uses the ZED SDK's RIGHT_HANDED_Z_UP_X_FWD axes (x forward, y left,
-         z up), so the default rotation (pi/2, -pi/2, 0) maps optical axes to
-         those. For a subject defined with x forward, z up, use all zeros. -->
+         zed_camera_frame, here the subject zed_mini on the camera that
+         zed_mini.launch.xml names zed_mini. The subject's origin and axes
+         have to be the left lens optical frame: z forward out of the lens,
+         x to the camera's right, y down. -->
     <arg name="zed_anchor" default="true" description="Publish world -> fusion_world from a Vicon-tracked ZED camera and draw the ZED skeletons"/>
-    <arg name="zed_camera_pose_topic" default="/vicon/zed_10026981/zed_10026981"/>
-    <arg name="zed_camera_frame" default="zed_right_left_camera_optical_frame"/>
+    <arg name="zed_camera_pose_topic" default="/vicon/zed_mini/zed_mini"/>
+    <arg name="zed_camera_frame" default="zed_mini_left_camera_optical_frame"/>
     <arg name="fusion_frame" default="fusion_world"/>
-    <arg name="zed_mount_x" default="0.0"/>
-    <arg name="zed_mount_y" default="0.0"/>
-    <arg name="zed_mount_z" default="0.0"/>
-    <arg name="zed_mount_roll" default="1.5707963267948966"/>
-    <arg name="zed_mount_pitch" default="-1.5707963267948966"/>
-    <arg name="zed_mount_yaw" default="0.0"/>
 
     <!-- Publishes PoseStamped in world_frame (metres, stamped with its own
          clock), static TF world_frame -> vicon_frame, and TF
@@ -80,14 +73,14 @@
         </include>
     </group>
 
-    <node pkg="tf2_ros" exec="static_transform_publisher" name="vicon_mount_frame_publisher"
+    <node if="$(var localize_robot)" pkg="tf2_ros" exec="static_transform_publisher" name="vicon_mount_frame_publisher"
         args="--x $(var mount_x) --y $(var mount_y) --z $(var mount_z) --roll $(var mount_roll) --pitch $(var mount_pitch) --yaw $(var mount_yaw) --frame-id $(var mount_parent_frame) --child-frame-id $(var mount_frame)">
         <param name="use_sim_time" value="$(var use_sim_time)"/>
     </node>
 
     <!-- world <- pelvis = (world <- Vicon subject) (mount_frame <- pelvis),
          with the kinematics evaluated at the Vicon stamp. -->
-    <include file="$(find-pkg-share g1_navigation)/launch/apriltag_localization.launch.xml">
+    <include if="$(var localize_robot)" file="$(find-pkg-share g1_navigation)/launch/apriltag_localization.launch.xml">
         <arg name="tag_pose_topic" value="$(var vicon_pose_topic)"/>
         <arg name="world_frame" value="$(var world_frame)"/>
         <arg name="detected_tag_frame" value="$(var vicon_child_frame)"/>
@@ -103,12 +96,6 @@
             <param name="world_frame" value="$(var world_frame)"/>
             <param name="fusion_frame" value="$(var fusion_frame)"/>
             <param name="camera_frame" value="$(var zed_camera_frame)"/>
-            <param name="mount_x" value="$(var zed_mount_x)"/>
-            <param name="mount_y" value="$(var zed_mount_y)"/>
-            <param name="mount_z" value="$(var zed_mount_z)"/>
-            <param name="mount_roll" value="$(var zed_mount_roll)"/>
-            <param name="mount_pitch" value="$(var zed_mount_pitch)"/>
-            <param name="mount_yaw" value="$(var zed_mount_yaw)"/>
             <param name="use_sim_time" value="$(var use_sim_time)"/>
         </node>
 

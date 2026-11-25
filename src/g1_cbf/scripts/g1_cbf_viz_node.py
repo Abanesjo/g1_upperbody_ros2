@@ -55,7 +55,10 @@ class G1CBFVizNode(Node):
         self.declare_parameter('collision_geometry', 'capsules')
         self.declare_parameter('sphere_interpolation_level', 0)
         self.declare_parameter('sphere_radius_gain', 1.0)
-        self.declare_parameter('head_collider_radius', 0.3)
+        # Radius of the disc drawn at the pelvis; set it to the
+        # pelvis_collider_radius of cmd_vel_cbf_node, whose QP keeps that
+        # disc inside the workspace circle and away from humans.
+        self.declare_parameter('pelvis_collider_radius', 0.3)
         self.declare_parameter('world_frame', WORLD_FRAME)
         self.declare_parameter('pelvis_frame', PELVIS_FRAME)
         self.declare_parameter('human_timeout_sec', 0.5)
@@ -95,8 +98,8 @@ class G1CBFVizNode(Node):
                 self.get_parameter('sphere_interpolation_level').value
             ),
             sphere_radius_gain=self.get_parameter('sphere_radius_gain').value,
-            head_collider_radius=(
-                self.get_parameter('head_collider_radius').value
+            pelvis_collider_radius=(
+                self.get_parameter('pelvis_collider_radius').value
             ),
         )
 

@@ -8,9 +8,14 @@ State z = (11,) controlled joint positions.
 Control u = (11,) joint velocities.
 Dynamics: z_dot = u  (f=0, g=I, relative degree 1).
 
+The barriers are the self-collision pairs followed by one slot per selected
+robot-human pair. Everything is expressed in the pelvis frame, so the pose of
+the pelvis in the world is not an input.
+
 With base_yaw_control the state and the control get a 12th entry: the base
 yaw psi about the pelvis z axis, measured from the current pelvis heading
-(so it is evaluated at 0), and its rate.
+(so it is evaluated at 0), and its rate. Turning the base moves the humans
+in the pelvis frame, so psi acts on the robot-human barriers only.
 """
 
 import jax
@@ -31,7 +36,7 @@ from g1_cbf.jax_kinematics import (
     N_HUMAN_CAPSULES,
     N_LEG_JOINTS,
     N_CONTROLLED_JOINTS,
-    HEAD_COLLIDER_BODY_INDEX,
+    TORSO_BODY_INDEX,
     RADII,
 )
 
@@ -131,7 +136,6 @@ class G1CollisionCBFConfig(CBFConfig):
         else:
             self.num_internal_barriers = N_SELF_PAIRS
             self.num_external_barriers = self.external_pair_slots
-        self.num_head_circle_barriers = 1
 
         self.base_yaw_control = bool(base_yaw_control)
         self.num_controls = N_CONTROLLED_JOINTS + int(self.base_yaw_control)
@@ -163,7 +167,6 @@ class G1CollisionCBFConfig(CBFConfig):
         self.alpha_gains = jnp.concatenate([
             internal_gamma * jnp.ones(self.num_internal_barriers),
             external_gamma * jnp.ones(self.num_external_barriers),
-            external_gamma * jnp.ones(self.num_head_circle_barriers),
         ])
 
         # Dummy args for cbfpy validation
@@ -173,12 +176,6 @@ class G1CollisionCBFConfig(CBFConfig):
         dummy_pair_mask = jnp.zeros(self.external_pair_slots, dtype=bool)
         dummy_internal_indices = jnp.zeros((self.internal_pair_slots, 4), dtype=jnp.int32)
         dummy_internal_mask = jnp.zeros(self.internal_pair_slots, dtype=bool)
-        dummy_pelvis_position = jnp.zeros(3)
-        dummy_pelvis_quat = jnp.array([0.0, 0.0, 0.0, 1.0])
-        dummy_workspace_center_xy = jnp.zeros(2)
-        dummy_world_circle_radius = jnp.array(3.0)
-        dummy_head_collider_radius = jnp.array(0.3)
-        dummy_head_circle_enabled = jnp.array(False)
 
         super().__init__(
             n=self.num_controls,
@@ -195,12 +192,6 @@ class G1CollisionCBFConfig(CBFConfig):
                 dummy_pair_mask,
                 dummy_internal_indices,
                 dummy_internal_mask,
-                dummy_pelvis_position,
-                dummy_pelvis_quat,
-                dummy_workspace_center_xy,
-                dummy_world_circle_radius,
-                dummy_head_collider_radius,
-                dummy_head_circle_enabled,
             ),
         )
 
@@ -218,37 +209,33 @@ class G1CollisionCBFConfig(CBFConfig):
 
     def h_1(self, z, q_legs, human_capsules, active_pair_indices,
             active_pair_mask, active_internal_indices, active_internal_mask,
-            pelvis_position, pelvis_quat, workspace_center_xy,
-            world_circle_radius, head_collider_radius, head_circle_enabled,
             **kwargs):
+        """Barrier values: the self-collision rows, then the external slots.
+
+        human_capsules is (N_HUMAN_CAPSULES, 7) rows of [a, b, radius] in
+        the pelvis frame. active_pair_indices is (external_pair_slots, 2)
+        rows of [robot body, human capsule]; a slot whose active_pair_mask
+        is false returns 1.0. The active_internal_* arguments select the
+        sphere pairs of sphere mode and are ignored in capsule mode.
+        """
         if self.geom == 'spheres':
             return self._h1_spheres(
                 z, q_legs, human_capsules, active_pair_indices,
                 active_pair_mask, active_internal_indices, active_internal_mask,
-                pelvis_position, pelvis_quat, workspace_center_xy,
-                world_circle_radius, head_collider_radius,
-                head_circle_enabled,
             )
         else:
             return self._h1_capsules(
                 z, q_legs, human_capsules, active_pair_indices,
-                active_pair_mask, pelvis_position, pelvis_quat,
-                workspace_center_xy, world_circle_radius,
-                head_collider_radius, head_circle_enabled,
+                active_pair_mask,
             )
 
     def alpha(self, h, q_legs=None, human_capsules=None,
               active_pair_indices=None, active_pair_mask=None,
               active_internal_indices=None, active_internal_mask=None,
-              pelvis_position=None, pelvis_quat=None,
-              workspace_center_xy=None,
-              world_circle_radius=None, head_collider_radius=None,
-              head_circle_enabled=None, **kwargs):
+              **kwargs):
         del (
             q_legs, human_capsules, active_pair_mask,
-            active_internal_indices, active_internal_mask, pelvis_position,
-            pelvis_quat, workspace_center_xy, world_circle_radius,
-            head_collider_radius, head_circle_enabled, kwargs,
+            active_internal_indices, active_internal_mask, kwargs,
         )
         if active_pair_indices is None:
             return self.alpha_gains * h
@@ -256,7 +243,7 @@ class G1CollisionCBFConfig(CBFConfig):
 
     def _alpha_gains_for_pairs(self, active_pair_indices):
         external_pair_gains = jnp.where(
-            active_pair_indices[:, 0] == HEAD_COLLIDER_BODY_INDEX,
+            active_pair_indices[:, 0] == TORSO_BODY_INDEX,
             self.external_torso_gamma,
             self.external_gamma,
         )
@@ -270,7 +257,6 @@ class G1CollisionCBFConfig(CBFConfig):
         return jnp.concatenate([
             self.internal_gamma * jnp.ones(self.num_internal_barriers),
             external_gains,
-            self.external_gamma * jnp.ones(self.num_head_circle_barriers),
         ])
 
     # ------------------------------------------------------------------
@@ -278,9 +264,7 @@ class G1CollisionCBFConfig(CBFConfig):
     # ------------------------------------------------------------------
 
     def _h1_capsules(self, z, q_legs, human_capsules, active_pair_indices,
-                     active_pair_mask, pelvis_position, pelvis_quat,
-                     workspace_center_xy, world_circle_radius,
-                     head_collider_radius, head_circle_enabled):
+                     active_pair_mask):
         q, base_yaw = self._split_state(z)
         a_robot, b_robot = capsule_endpoints_all(q, q_legs)
         barriers = []
@@ -299,7 +283,7 @@ class G1CollisionCBFConfig(CBFConfig):
         i = active_pair_indices[:, 0]
         j = active_pair_indices[:, 1]
         margin = jnp.where(
-            i == HEAD_COLLIDER_BODY_INDEX,
+            i == TORSO_BODY_INDEX,
             self.external_torso_margin_phi,
             self.external_margin_phi,
         )
@@ -317,20 +301,7 @@ class G1CollisionCBFConfig(CBFConfig):
         )
         external = jnp.where(active_pair_mask, external, 1.0)
 
-        head = self._head_circle_barrier(
-            a_robot[HEAD_COLLIDER_BODY_INDEX],
-            pelvis_position,
-            pelvis_quat,
-            workspace_center_xy,
-            world_circle_radius,
-            head_collider_radius,
-            head_circle_enabled,
-            base_yaw,
-        )
-
-        return jnp.concatenate([
-            jnp.stack(barriers), external, head[None],
-        ])
+        return jnp.concatenate([jnp.stack(barriers), external])
 
     # ------------------------------------------------------------------
     # Sphere mode
@@ -338,9 +309,7 @@ class G1CollisionCBFConfig(CBFConfig):
 
     def _h1_spheres(self, z, q_legs, human_capsules, active_pair_indices,
                     active_pair_mask, active_internal_indices,
-                    active_internal_mask, pelvis_position, pelvis_quat,
-                    workspace_center_xy, world_circle_radius,
-                    head_collider_radius, head_circle_enabled):
+                    active_internal_mask):
         q, base_yaw = self._split_state(z)
         a_robot, b_robot = capsule_endpoints_all(q, q_legs)
         rg = self.radius_gain
@@ -381,7 +350,7 @@ class G1CollisionCBFConfig(CBFConfig):
             hj_centers = human_centers[j]
             ri = RADII[i] * rg
             margin = jnp.where(
-                i == HEAD_COLLIDER_BODY_INDEX,
+                i == TORSO_BODY_INDEX,
                 self.external_torso_margin_phi,
                 self.external_margin_phi,
             )
@@ -402,17 +371,6 @@ class G1CollisionCBFConfig(CBFConfig):
                         1.0,
                     ))
 
-        barriers.append(self._head_circle_barrier(
-            a_robot[HEAD_COLLIDER_BODY_INDEX],
-            pelvis_position,
-            pelvis_quat,
-            workspace_center_xy,
-            world_circle_radius,
-            head_collider_radius,
-            head_circle_enabled,
-            base_yaw,
-        ))
-
         return jnp.array(barriers)
 
     def _split_state(self, z):
@@ -432,38 +390,6 @@ class G1CollisionCBFConfig(CBFConfig):
             [c * x - s * y, s * x + c * y, points[..., 2]], axis=-1,
         )
 
-    def _head_circle_barrier(self, head_center_pelvis, pelvis_position,
-                             pelvis_quat, workspace_center_xy,
-                             world_circle_radius, head_collider_radius,
-                             head_circle_enabled, base_yaw=None):
-        if base_yaw is not None:
-            head_center_pelvis = self._rotate_z(head_center_pelvis, base_yaw)
-        head_center_world = (
-            pelvis_position
-            + self._quat_rotate(pelvis_quat, head_center_pelvis)
-        )
-        safe_radius = (
-            world_circle_radius
-            - head_collider_radius
-            - self.external_margin_phi
-        )
-        horizontal_dist_sq = jnp.sum(
-            (head_center_world[:2] - workspace_center_xy) ** 2
-        )
-        phi = safe_radius ** 2 - horizontal_dist_sq
-        return jnp.where(head_circle_enabled, phi, 1.0)
-
-    @staticmethod
-    def _quat_rotate(quat_xyzw, vec):
-        quat_xyzw = quat_xyzw / jnp.maximum(
-            jnp.linalg.norm(quat_xyzw),
-            1e-9,
-        )
-        q_vec = quat_xyzw[:3]
-        q_w = quat_xyzw[3]
-        t = 2.0 * jnp.cross(q_vec, vec)
-        return vec + q_w * t + jnp.cross(q_vec, t)
-
     @staticmethod
     def _padded_sphere_centers(a_all, b_all, counts, max_count):
         centers = []
@@ -481,8 +407,31 @@ class G1CollisionCBFConfig(CBFConfig):
         return proximity(r1 + expanded, a1, b1, r2 + expanded, a2, b2)
 
 
+# Human rows the base-velocity QP is compiled for, one per human. 128 holds
+# the humans of a full /human/colliders message (N_HUMAN_CAPSULES, 1100
+# capsules): a complete human is 9 capsules from zedx_driver_ros2's
+# human_mapping and 11 from g1_human, so at most 122 of them.
+N_HUMAN_PELVIS_SLOTS = 128
+
+
 class G1CmdVelCBFConfig(CBFConfig):
-    """CBF config for planar base velocity safety constraints."""
+    """CBF config for planar base velocity safety constraints.
+
+    State z = (2,) XY of the robot pelvis in the world frame.
+    Control u = (2,) planar velocity in the pelvis frame.
+    Dynamics: z_dot = G u, the columns of G being the pelvis x and y axes
+    in the world XY plane  (f=0, relative degree 1).
+
+    Barrier 0 keeps the pelvis at least workspace_margin inside the workspace
+    circle. Barriers 1..N_HUMAN_PELVIS_SLOTS keep it clear of one human each:
+    the pelvis carries a horizontal disc of radius pelvis_collider_radius,
+    the human's pelvis one of the human's torso radius, and
+    external_margin_phi stays between the two. pelvis_collider_radius and
+    external_margin_phi act on the human rows only, workspace_margin on the
+    workspace row only. Nothing else of a human, and nothing of the robot
+    above or below its pelvis, enters this QP. Every barrier uses
+    external_gamma.
+    """
 
     def __init__(
         self,
@@ -491,11 +440,14 @@ class G1CmdVelCBFConfig(CBFConfig):
         lin_vel_x_limits: list = None,
         lin_vel_y_limits: list = None,
         solver_tol: float = 1e-3,
+        workspace_margin: float = 0.4,
     ):
         if external_gamma <= 0.0:
             raise ValueError('external_gamma must be positive')
         if external_margin_phi < 0.0:
             raise ValueError('external_margin_phi must be non-negative')
+        if workspace_margin < 0.0:
+            raise ValueError('workspace_margin must be non-negative')
 
         lin_vel_x_limits = lin_vel_x_limits or [-0.5, 1.0]
         lin_vel_y_limits = lin_vel_y_limits or [-0.5, 0.5]
@@ -508,27 +460,20 @@ class G1CmdVelCBFConfig(CBFConfig):
 
         self.external_gamma = external_gamma
         self.external_margin_phi = external_margin_phi
-        self.num_human_endpoint_barriers = 2 * N_HUMAN_CAPSULES
+        self.workspace_margin = workspace_margin
+        self.num_human_barriers = N_HUMAN_PELVIS_SLOTS
         self.alpha_gains = external_gamma * jnp.ones(
-            1 + self.num_human_endpoint_barriers,
+            1 + self.num_human_barriers,
         )
 
         dummy_pelvis_quat = jnp.array([0.0, 0.0, 0.0, 1.0])
         dummy_workspace_center_xy = jnp.zeros(2)
         dummy_world_circle_radius = jnp.array(3.0)
-        dummy_head_collider_radius = jnp.array(0.3)
+        dummy_pelvis_collider_radius = jnp.array(0.3)
         dummy_cbf_enabled = jnp.array(True)
-        dummy_human_endpoint_points_xy = jnp.zeros((
-            self.num_human_endpoint_barriers,
-            2,
-        ))
-        dummy_human_endpoint_radii = jnp.zeros(
-            self.num_human_endpoint_barriers,
-        )
-        dummy_human_endpoint_mask = jnp.zeros(
-            self.num_human_endpoint_barriers,
-            dtype=bool,
-        )
+        dummy_human_pelvis_xy = jnp.zeros((self.num_human_barriers, 2))
+        dummy_human_torso_radii = jnp.zeros(self.num_human_barriers)
+        dummy_human_mask = jnp.zeros(self.num_human_barriers, dtype=bool)
 
         super().__init__(
             n=2,
@@ -542,11 +487,11 @@ class G1CmdVelCBFConfig(CBFConfig):
                 dummy_pelvis_quat,
                 dummy_workspace_center_xy,
                 dummy_world_circle_radius,
-                dummy_head_collider_radius,
+                dummy_pelvis_collider_radius,
                 dummy_cbf_enabled,
-                dummy_human_endpoint_points_xy,
-                dummy_human_endpoint_radii,
-                dummy_human_endpoint_mask,
+                dummy_human_pelvis_xy,
+                dummy_human_torso_radii,
+                dummy_human_mask,
             ),
         )
 
@@ -565,39 +510,45 @@ class G1CmdVelCBFConfig(CBFConfig):
         return jnp.stack([body_x_world, body_y_world], axis=1)
 
     def h_1(self, z, pelvis_quat, workspace_center_xy,
-            world_circle_radius, head_collider_radius, cbf_enabled,
-            human_endpoint_points_xy, human_endpoint_radii,
-            human_endpoint_mask, **kwargs):
+            world_circle_radius, pelvis_collider_radius, cbf_enabled,
+            human_pelvis_xy, human_torso_radii, human_mask, **kwargs):
+        """Barrier values: the workspace row, then one row per human slot.
+
+        Args:
+            z: (2,) robot pelvis XY in the world frame.
+            pelvis_quat: world orientation of the pelvis; only g reads it.
+            workspace_center_xy: (2,) centre of the workspace circle.
+            world_circle_radius: radius of the workspace circle.
+            pelvis_collider_radius: radius of the disc around the pelvis
+                that the humans stay out of.
+            cbf_enabled: False turns every row off.
+            human_pelvis_xy: (N_HUMAN_PELVIS_SLOTS, 2) pelvis XY per human.
+            human_torso_radii: (N_HUMAN_PELVIS_SLOTS,) torso capsule radii.
+            human_mask: (N_HUMAN_PELVIS_SLOTS,) True for the slots in use.
+
+        A row that is off returns 1.0.
+        """
         del pelvis_quat
-        world_safe_radius = (
-            world_circle_radius
-            - head_collider_radius
-            - self.external_margin_phi
-        )
+        world_safe_radius = world_circle_radius - self.workspace_margin
         world_phi = (
             world_safe_radius ** 2
             - jnp.sum((z - workspace_center_xy) ** 2)
         )
 
-        endpoint_safe_radii = (
-            head_collider_radius
-            + human_endpoint_radii
+        human_clearances = (
+            pelvis_collider_radius
+            + human_torso_radii
             + self.external_margin_phi
         )
-        endpoint_delta = z - human_endpoint_points_xy
-        endpoint_phi = (
-            jnp.sum(endpoint_delta ** 2, axis=1)
-            - endpoint_safe_radii ** 2
+        human_phi = (
+            jnp.sum((z - human_pelvis_xy) ** 2, axis=1)
+            - human_clearances ** 2
         )
-        endpoint_phi = jnp.where(
-            cbf_enabled & human_endpoint_mask,
-            endpoint_phi,
-            1.0,
-        )
+        human_phi = jnp.where(cbf_enabled & human_mask, human_phi, 1.0)
 
         return jnp.concatenate([
             jnp.array([jnp.where(cbf_enabled, world_phi, 1.0)]),
-            endpoint_phi,
+            human_phi,
         ])
 
     def alpha(self, h, *args, **kwargs):
