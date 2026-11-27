@@ -8,9 +8,8 @@
 
 namespace g1_bridge {
 
-// Computes model gravity in the caller-provided joint order. The rigid-body
-// model is intentionally hidden so users of this header do not depend on
-// Pinocchio implementation details.
+// Computes model inverse-dynamics bias torques (gravity or gravity + Coriolis)
+// in the caller-provided joint order, hiding Pinocchio details from callers.
 class GravityCompensation {
  public:
   GravityCompensation(const std::string &urdf_path,
@@ -23,9 +22,18 @@ class GravityCompensation {
   GravityCompensation(const GravityCompensation &) = delete;
   GravityCompensation &operator=(const GravityCompensation &) = delete;
 
+  // Static gravity g(q).
   const std::vector<double> &Compute(
       const std::array<double, 4> &base_orientation_wxyz,
       const std::vector<double> &joint_positions);
+
+  // Gravity + Coriolis/centrifugal g(q) + C(q, v)v (base_angular_velocity in
+  // the pelvis body frame).
+  const std::vector<double> &Compute(
+      const std::array<double, 4> &base_orientation_wxyz,
+      const std::array<double, 3> &base_angular_velocity,
+      const std::vector<double> &joint_positions,
+      const std::vector<double> &joint_velocities);
 
   std::size_t joint_count() const noexcept;
 

@@ -45,7 +45,9 @@ class GravityCompensation::Impl {
     }
 
     root_configuration_ = model_.joints[1].idx_q();
+    root_velocity_ = model_.joints[1].idx_v();
     configuration_ = pinocchio::neutral(model_);
+    velocity_ = Eigen::VectorXd::Zero(model_.nv);
     data_ = std::make_unique<pinocchio::Data>(model_);
 
     joint_indices_.reserve(joint_names.size());
@@ -63,12 +65,64 @@ class GravityCompensation::Impl {
       }
       joint_indices_.push_back({joint.idx_q(), joint.idx_v()});
     }
-    gravity_.resize(joint_indices_.size());
+    torques_.resize(joint_indices_.size());
   }
 
   const std::vector<double> &Compute(
       const std::array<double, 4> &base_orientation_wxyz,
       const std::vector<double> &joint_positions) {
+    SetConfiguration(base_orientation_wxyz, joint_positions);
+    const auto &generalized_gravity = pinocchio::computeGeneralizedGravity(
+        model_, *data_, configuration_);
+    for (std::size_t i = 0; i < joint_indices_.size(); ++i) {
+      torques_[i] = generalized_gravity[joint_indices_[i].velocity];
+    }
+    return torques_;
+  }
+
+  const std::vector<double> &Compute(
+      const std::array<double, 4> &base_orientation_wxyz,
+      const std::array<double, 3> &base_angular_velocity,
+      const std::vector<double> &joint_positions,
+      const std::vector<double> &joint_velocities) {
+    SetConfiguration(base_orientation_wxyz, joint_positions);
+    if (joint_velocities.size() != joint_indices_.size()) {
+      throw std::invalid_argument(
+          "joint_velocities size does not match the gravity model joint order");
+    }
+    for (const double value : base_angular_velocity) {
+      if (!std::isfinite(value)) {
+        throw std::invalid_argument(
+            "base angular velocity must contain finite values");
+      }
+    }
+
+    // Pinocchio's free-flyer local velocity stores [v_linear (0..2), omega (3..5)].
+    velocity_.setZero();
+    velocity_[root_velocity_ + 3] = base_angular_velocity[0];
+    velocity_[root_velocity_ + 4] = base_angular_velocity[1];
+    velocity_[root_velocity_ + 5] = base_angular_velocity[2];
+    for (std::size_t i = 0; i < joint_velocities.size(); ++i) {
+      if (!std::isfinite(joint_velocities[i])) {
+        throw std::invalid_argument(
+            "joint_velocities must contain finite values");
+      }
+      velocity_[joint_indices_[i].velocity] = joint_velocities[i];
+    }
+
+    const auto &nle = pinocchio::nonLinearEffects(
+        model_, *data_, configuration_, velocity_);
+    for (std::size_t i = 0; i < joint_indices_.size(); ++i) {
+      torques_[i] = nle[joint_indices_[i].velocity];
+    }
+    return torques_;
+  }
+
+  std::size_t joint_count() const noexcept { return joint_indices_.size(); }
+
+ private:
+  void SetConfiguration(const std::array<double, 4> &base_orientation_wxyz,
+                        const std::vector<double> &joint_positions) {
     if (joint_positions.size() != joint_indices_.size()) {
       throw std::invalid_argument(
           "joint_positions size does not match the gravity model joint order");
@@ -89,8 +143,7 @@ class GravityCompensation::Impl {
     }
 
     const double inverse_norm = 1.0 / std::sqrt(squared_norm);
-    // Pinocchio's free-flyer configuration stores its quaternion as xyzw,
-    // while Unitree LowState and this API use wxyz.
+    // Pinocchio stores free-flyer quaternion as xyzw; Unitree LowState uses wxyz.
     configuration_[root_configuration_ + 3] =
         base_orientation_wxyz[1] * inverse_norm;
     configuration_[root_configuration_ + 4] =
@@ -107,24 +160,16 @@ class GravityCompensation::Impl {
       }
       configuration_[joint_indices_[i].configuration] = joint_positions[i];
     }
-
-    const auto &generalized_gravity = pinocchio::computeGeneralizedGravity(
-        model_, *data_, configuration_);
-    for (std::size_t i = 0; i < joint_indices_.size(); ++i) {
-      gravity_[i] = generalized_gravity[joint_indices_[i].velocity];
-    }
-    return gravity_;
   }
 
-  std::size_t joint_count() const noexcept { return joint_indices_.size(); }
-
- private:
   pinocchio::Model model_;
   std::unique_ptr<pinocchio::Data> data_;
   Eigen::VectorXd configuration_;
+  Eigen::VectorXd velocity_;
   std::vector<JointIndex> joint_indices_;
-  std::vector<double> gravity_;
+  std::vector<double> torques_;
   int root_configuration_{};
+  int root_velocity_{};
 };
 
 GravityCompensation::GravityCompensation(
@@ -142,6 +187,15 @@ const std::vector<double> &GravityCompensation::Compute(
     const std::array<double, 4> &base_orientation_wxyz,
     const std::vector<double> &joint_positions) {
   return impl_->Compute(base_orientation_wxyz, joint_positions);
+}
+
+const std::vector<double> &GravityCompensation::Compute(
+    const std::array<double, 4> &base_orientation_wxyz,
+    const std::array<double, 3> &base_angular_velocity,
+    const std::vector<double> &joint_positions,
+    const std::vector<double> &joint_velocities) {
+  return impl_->Compute(base_orientation_wxyz, base_angular_velocity,
+                        joint_positions, joint_velocities);
 }
 
 std::size_t GravityCompensation::joint_count() const noexcept {

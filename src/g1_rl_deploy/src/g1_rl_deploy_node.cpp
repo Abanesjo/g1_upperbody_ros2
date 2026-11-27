@@ -310,6 +310,7 @@ public:
         // MJLab max_command_delta_from_current: with wbc=false each upper-body
         // target is clamped to the measured position +- this many radians.
         this->declare_parameter<double>("upper_body_max_delta", 1.5);
+        this->declare_parameter<double>("upper_body_max_velocity", 4.0);
         // Range of the upper-body commands in training (MJLab
         // UPPER_BODY_JOINT_RANGES, 80% of the joint limits; wrists fixed at 0).
         this->declare_parameter<std::vector<double>>("upper_body_command_limits.lower", {
@@ -344,6 +345,7 @@ public:
         gait_period_ = this->get_parameter("gait_period").as_double();
         wbc_ = this->get_parameter("wbc").as_bool();
         upper_body_max_delta_ = this->get_parameter("upper_body_max_delta").as_double();
+        upper_body_max_vel_ = this->get_parameter("upper_body_max_velocity").as_double();
         default_pos_ = this->get_parameter("default_joint_pos").as_double_array();
         action_scale_ = this->get_parameter("action_scale").as_double_array();
         if (default_pos_.size() != NUM_MOTOR) {
@@ -466,10 +468,24 @@ private:
                 if (msg->name[j] == JOINT_NAMES[UPPER_BODY_INDICES[i]]) {
                     // Keep the command inside the trained range: it is both an
                     // observation and the PD target of this joint.
-                    if (j < msg->position.size())
+                    bool clamped_low = false;
+                    bool clamped_high = false;
+                    if (j < msg->position.size()) {
+                        const double raw = msg->position[j];
+                        clamped_low = raw < upper_body_cmd_lower_[i];
+                        clamped_high = raw > upper_body_cmd_upper_[i];
                         upper_body_cmd_[i] = static_cast<float>(std::clamp(
-                            msg->position[j],
-                            upper_body_cmd_lower_[i], upper_body_cmd_upper_[i]));
+                            raw, upper_body_cmd_lower_[i], upper_body_cmd_upper_[i]));
+                    }
+                    float vel = 0.0f;
+                    if (j < msg->velocity.size() && std::isfinite(msg->velocity[j])) {
+                        const double v = std::clamp(
+                            msg->velocity[j], -upper_body_max_vel_, upper_body_max_vel_);
+                        if (!(clamped_low && v < 0.0) && !(clamped_high && v > 0.0)) {
+                            vel = static_cast<float>(v);
+                        }
+                    }
+                    upper_body_vel_[i] = vel;
                     break;
                 }
             }
@@ -582,19 +598,24 @@ private:
             // remain under RL authority.
             cmd.name.assign(JOINT_NAMES.begin(), JOINT_NAMES.end());
             cmd.position.resize(NUM_MOTOR);
+            cmd.velocity.assign(NUM_MOTOR, 0.0);
             for (int i = 0; i < NUM_MOTOR; ++i)
                 cmd.position[i] = raw_action[i] * action_scale_[i] + default_pos_[i];
 
             if (!wbc_) {
                 // Override all 17 upper-body targets, wrists included. The CBF
-                // publishes only the 11 non-wrist joints, so the wrists hold
-                // their default pose unless another source sends them.
+                // publishes only the 11 non-wrist joints (with velocity feedforward),
+                // so the wrists hold their default pose with zero velocity.
                 for (int i = 0; i < NUM_UPPER_BODY_CMD; ++i) {
                     const int motor_idx = UPPER_BODY_INDICES[i];
                     const double current = motor_q_[motor_idx];
-                    cmd.position[motor_idx] = std::clamp(
-                        static_cast<double>(upper_body_cmd_[i]),
-                        current - upper_body_max_delta_, current + upper_body_max_delta_);
+                    const double raw = static_cast<double>(upper_body_cmd_[i]);
+                    const double low = current - upper_body_max_delta_;
+                    const double high = current + upper_body_max_delta_;
+                    cmd.position[motor_idx] = std::clamp(raw, low, high);
+                    cmd.velocity[motor_idx] = (raw < low || raw > high)
+                        ? 0.0
+                        : static_cast<double>(upper_body_vel_[i]);
                 }
             }
 
@@ -626,6 +647,7 @@ private:
     std::vector<double> upper_body_cmd_lower_, upper_body_cmd_upper_;
     double control_dt_, standup_duration_, gait_period_;
     double upper_body_max_delta_{1.5};
+    double upper_body_max_vel_{4.0};
     std::array<float, 2> vel_limit_x_, vel_limit_y_, vel_limit_z_;
     PolicyType policy_type_{PolicyType::kMlp};
     bool wbc_{false};
@@ -643,6 +665,7 @@ private:
     std::array<float, 3> imu_gyro_ = {};
     std::array<float, 3> vel_cmd_ = {0.0f, 0.0f, 0.0f};
     std::array<float, NUM_UPPER_BODY_CMD> upper_body_cmd_ = {};
+    std::array<float, NUM_UPPER_BODY_CMD> upper_body_vel_ = {};
 };
 
 int main(int argc, char** argv) {

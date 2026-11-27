@@ -2,6 +2,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -84,6 +85,10 @@ class G1BridgeNode : public rclcpp::Node {
     wbc_ = this->declare_parameter<bool>("wbc", true);
     const bool gravity =
         this->declare_parameter<bool>("gravity", true);
+    coriolis_compensation_ =
+        this->declare_parameter<bool>("coriolis_compensation", true);
+    velocity_lpf_cutoff_hz_ =
+        this->declare_parameter<double>("velocity_lpf_cutoff_hz", 20.0);
     const auto urdf_path =
         this->declare_parameter<std::string>("urdf_path", "");
     const auto network_interface =
@@ -119,9 +124,12 @@ class G1BridgeNode : public rclcpp::Node {
               std::vector<std::string>(JOINT_NAMES.begin(),
                                        JOINT_NAMES.end()));
       measured_positions_.resize(kNumMotors);
+      filtered_velocities_.assign(kNumMotors, 0.0);
       RCLCPP_INFO(this->get_logger(),
-                  "Upper-body gravity compensation enabled in neutral and "
-                  "control modes");
+                  "Upper-body %s compensation enabled in neutral and "
+                  "control modes (velocity LPF %.1f Hz)",
+                  coriolis_compensation_ ? "gravity + Coriolis" : "gravity",
+                  velocity_lpf_cutoff_hz_);
     } else if (wbc_) {
       RCLCPP_INFO(this->get_logger(),
                   "Gravity compensation inactive while wbc is enabled");
@@ -319,9 +327,39 @@ class G1BridgeNode : public rclcpp::Node {
               static_cast<double>(state.quaternion_wxyz[2]),
               static_cast<double>(state.quaternion_wxyz[3]),
           };
-          const auto &gravity =
-              gravity_compensation_->Compute(base_orientation,
-                                             measured_positions_);
+          const auto &gravity = [&]() -> const std::vector<double> & {
+            if (!coriolis_compensation_) {
+              return gravity_compensation_->Compute(base_orientation,
+                                                    measured_positions_);
+            }
+            const auto now_steady = std::chrono::steady_clock::now();
+            double alpha = 1.0;
+            if (has_filtered_velocity_ && velocity_lpf_cutoff_hz_ > 0.0) {
+              const double dt = std::clamp(
+                  std::chrono::duration<double>(
+                      now_steady - last_velocity_filter_time_)
+                      .count(),
+                  0.0, 0.05);
+              const double tau =
+                  1.0 / (2.0 * M_PI * velocity_lpf_cutoff_hz_);
+              alpha = dt / (tau + dt);
+            }
+            last_velocity_filter_time_ = now_steady;
+            has_filtered_velocity_ = true;
+            for (std::size_t k = 0; k < 3; ++k) {
+              filtered_gyro_[k] +=
+                  alpha * (static_cast<double>(state.gyroscope[k]) -
+                           filtered_gyro_[k]);
+            }
+            for (std::size_t i = 0; i < kNumMotors; ++i) {
+              filtered_velocities_[i] +=
+                  alpha * (static_cast<double>(state.dq[i]) -
+                           filtered_velocities_[i]);
+            }
+            return gravity_compensation_->Compute(
+                base_orientation, filtered_gyro_, measured_positions_,
+                filtered_velocities_);
+          }();
           for (std::size_t i = kUpperBodyStart; i < gravity.size(); ++i) {
             gravity_torques[i] = static_cast<float>(gravity[i]);
           }
@@ -497,11 +535,17 @@ class G1BridgeNode : public rclcpp::Node {
   bool has_latest_safe_cmd_{false};
   bool wbc_{true};
   bool gravity_enabled_{false};
+  bool coriolis_compensation_{true};
+  double velocity_lpf_cutoff_hz_{20.0};
   // The clock a LowState ages on: /clock on simulation time, else steady.
   rclcpp::Clock::SharedPtr lowstate_age_clock_;
 
   // Used by the SDK lowstate thread only.
   std::vector<double> measured_positions_;
+  std::vector<double> filtered_velocities_;
+  std::array<double, 3> filtered_gyro_{};
+  bool has_filtered_velocity_{false};
+  std::chrono::steady_clock::time_point last_velocity_filter_time_{};
   std::unique_ptr<g1_bridge::GravityCompensation> gravity_compensation_;
   std::chrono::steady_clock::duration state_publish_period_{};
   std::chrono::steady_clock::time_point next_state_publish_{};
