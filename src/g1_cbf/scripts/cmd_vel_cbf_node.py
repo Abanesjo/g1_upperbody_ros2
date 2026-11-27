@@ -32,10 +32,11 @@ from tf2_ros import TransformException
 
 from g1_cbf.cbf_config import G1CmdVelCBFConfig, N_HUMAN_PELVIS_SLOTS
 from g1_cbf.human_capsules import (
+    HumanPelvisVelocityTracker,
     capsule_arrays,
     human_data_is_fresh,
     human_data_time,
-    human_pelvis_circles,
+    human_pelvis_tracks,
     pad_human_pelvis_circles,
 )
 from g1_cbf.tf_pose import (
@@ -77,6 +78,7 @@ class CmdVelCBFNode(Node):
         self.declare_parameter('base_yaw_cbf', False)
         self.declare_parameter('max_yaw_rate', 1.0)
         self.declare_parameter('yaw_rate_timeout_sec', 0.2)
+        self.declare_parameter('human_vel_gain', 1.0)
 
         self._dt = float(self.get_parameter('dt').value)
         self._area_cbf = bool(self.get_parameter('area_cbf').value)
@@ -128,6 +130,9 @@ class CmdVelCBFNode(Node):
         self._yaw_rate_timeout_sec = float(
             self.get_parameter('yaw_rate_timeout_sec').value
         )
+        self._human_vel_gain = float(
+            self.get_parameter('human_vel_gain').value
+        )
 
         self._validate_params()
 
@@ -141,7 +146,8 @@ class CmdVelCBFNode(Node):
             f'area_cbf={self._area_cbf}, '
             f'lin_vel_x={self._lin_vel_x_limits}, '
             f'lin_vel_y={self._lin_vel_y_limits}, '
-            f'base_yaw_cbf={self._base_yaw_cbf}'
+            f'base_yaw_cbf={self._base_yaw_cbf}, '
+            f'human_vel_gain={self._human_vel_gain}'
         )
 
         self._build_cbf()
@@ -150,8 +156,12 @@ class CmdVelCBFNode(Node):
         self._pelvis_position = None
         self._pelvis_quat = None
         self._human_pelvis_xy = None
+        self._human_pelvis_vel = None
         self._human_torso_radii = None
         self._human_mask = None
+        self._human_vel_tracker = HumanPelvisVelocityTracker(
+            timeout_sec=self._human_timeout_sec,
+        )
         self._last_human_time = None
         self._yaw_rate_safe = None
         self._yaw_rate_safe_time = None
@@ -240,6 +250,9 @@ class CmdVelCBFNode(Node):
             raise ValueError(
                 'yaw_rate_timeout_sec must be finite and positive'
             )
+        human_vel_gain = getattr(self, '_human_vel_gain', 1.0)
+        if not np.isfinite(human_vel_gain) or human_vel_gain < 0.0:
+            raise ValueError('human_vel_gain must be finite and non-negative')
 
     def _build_cbf(self):
         self.get_logger().info(
@@ -252,6 +265,7 @@ class CmdVelCBFNode(Node):
             lin_vel_x_limits=self._lin_vel_x_limits,
             lin_vel_y_limits=self._lin_vel_y_limits,
             solver_tol=self._solver_tol,
+            human_vel_gain=getattr(self, '_human_vel_gain', 1.0),
         )
         self.cbf = CBF.from_config(config)
         cbf_ref = self.cbf
@@ -261,6 +275,7 @@ class CmdVelCBFNode(Node):
         def _safety_filter(z, u_des, *args, **kwargs):
             P, q, A, b, G, h = cbf_ref.qp_data(z, u_des, *args, **kwargs)
             del A, b
+            h = h.at[:cbf_ref.num_cbf].add(config.dh_dt(z, *args, **kwargs))
             x_qp = qpax.solve_qp_elastic_primal(
                 P, q, G, h,
                 penalty=jnp.asarray(cbf_ref.constraint_relaxation_penalties),
@@ -283,6 +298,7 @@ class CmdVelCBFNode(Node):
             jnp.zeros((N_HUMAN_PELVIS_SLOTS, 2), dtype=jnp.float64),
             jnp.zeros(N_HUMAN_PELVIS_SLOTS, dtype=jnp.float64),
             jnp.zeros(N_HUMAN_PELVIS_SLOTS, dtype=bool),
+            jnp.zeros((N_HUMAN_PELVIS_SLOTS, 2), dtype=jnp.float64),
         )
         self.get_logger().info(
             f'cmd_vel CBF ready - JIT compiled in '
@@ -331,7 +347,7 @@ class CmdVelCBFNode(Node):
             )
             return
 
-        pelvis_xy, torso_radii = human_pelvis_circles(
+        pelvis_xy, torso_radii, torso_names = human_pelvis_tracks(
             [capsule.name for capsule in msg.capsules],
             endpoints,
             capsule_radii,
@@ -363,6 +379,17 @@ class CmdVelCBFNode(Node):
             msg.header.stamp,
             self.get_clock().now(),
         )
+        tracker = getattr(self, '_human_vel_tracker', None)
+        vel_padded = np.zeros((N_HUMAN_PELVIS_SLOTS, 2), dtype=np.float64)
+        if tracker is not None and len(pelvis_xy):
+            vels = tracker.update(
+                pelvis_xy, torso_names, self._last_human_time.nanoseconds * 1e-9,
+            )
+            count = min(len(vels), N_HUMAN_PELVIS_SLOTS)
+            vel_padded[:count] = vels[:count]
+        elif tracker is not None:
+            tracker.reset()
+        self._human_pelvis_vel = vel_padded
 
     def _tick(self):
         cmd = self._latest_cmd
@@ -452,7 +479,12 @@ class CmdVelCBFNode(Node):
         return True, ''
 
     def _filter_planar_velocity(self, u_des_np, workspace_center_xy):
-        human_pelvis_xy, human_torso_radii, human_mask = self._human_args()
+        (
+            human_pelvis_xy,
+            human_torso_radii,
+            human_mask,
+            human_pelvis_vel,
+        ) = self._human_args()
         try:
             safe_jnp = self.cbf.safety_filter(
                 jnp.array(self._pelvis_position[:2], dtype=jnp.float64),
@@ -465,6 +497,7 @@ class CmdVelCBFNode(Node):
                 jnp.array(human_pelvis_xy, dtype=jnp.float64),
                 jnp.array(human_torso_radii, dtype=jnp.float64),
                 jnp.array(human_mask, dtype=bool),
+                jnp.array(human_pelvis_vel, dtype=jnp.float64),
             )
             safe = np.asarray(safe_jnp, dtype=np.float64)
         except Exception as exc:
@@ -484,10 +517,12 @@ class CmdVelCBFNode(Node):
 
     def _human_args(self):
         """Human slots for this tick; all masked out without fresh humans."""
+        zeros_vel = np.zeros((N_HUMAN_PELVIS_SLOTS, 2), dtype=np.float64)
         disabled = (
             np.zeros((N_HUMAN_PELVIS_SLOTS, 2), dtype=np.float64),
             np.zeros(N_HUMAN_PELVIS_SLOTS, dtype=np.float64),
             np.zeros(N_HUMAN_PELVIS_SLOTS, dtype=bool),
+            zeros_vel,
         )
         if (
             self._human_pelvis_xy is None
@@ -512,16 +547,29 @@ class CmdVelCBFNode(Node):
             )
             return disabled
 
+        vel = getattr(self, '_human_pelvis_vel', None)
+        if vel is None:
+            vel = zeros_vel
+        else:
+            tracker = getattr(self, '_human_vel_tracker', None)
+            if tracker is not None:
+                vel = tracker.decayed(vel, now.nanoseconds * 1e-9)
+
         return (
             self._human_pelvis_xy,
             self._human_torso_radii,
             self._human_mask,
+            vel,
         )
 
     def _clear_humans(self):
         self._human_pelvis_xy = None
+        self._human_pelvis_vel = None
         self._human_torso_radii = None
         self._human_mask = None
+        tracker = getattr(self, '_human_vel_tracker', None)
+        if tracker is not None:
+            tracker.reset()
 
     def _clip_planar_velocity(self, u_np):
         return np.array([

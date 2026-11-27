@@ -294,8 +294,10 @@ def _node(workspace_enabled=True, workspace_cbf_available=True,
     node._max_angular_z = 1.0
     node._mimic_kp_linear = 1.5
     node._mimic_kd_linear = 0.05
+    node._mimic_kff_linear = 0.0
     node._mimic_kp_yaw = 1.5
     node._mimic_kd_yaw = 0.05
+    node._mimic_kff_yaw = 0.0
     node._mimic_position_deadzone = 0.05
     node._mimic_yaw_deadzone = math.radians(5.0)
     node._mirror = mirror
@@ -1525,3 +1527,30 @@ def test_second_tf_lookup_shares_the_buffer_without_another_listener(
     assert listeners == [first.buffer]
     assert second.buffer is first.buffer
     assert second.describe() == 'world -> pelvis'
+
+
+def test_mimic_feedforward_tracks_mirrored_glide_and_turn_and_resets_on_jump():
+    # Side-by-side mirror: both face +x, robot at (0, -2), human at (0, 0).
+    node = _mirror_node(human=(0.0, 0.0, 0.0), robot=(0.0, -2.0, 0.0))
+    node._mimic_kff_linear = 1.0
+    node._mimic_kff_yaw = 1.0
+
+    # Human glides +x at 0.4 m/s and turns left at +0.5 rad/s while robot stays
+    # right on the target pose (zero error -> output comes purely from FF!).
+    dt = 0.05
+    for step in range(1, 12):
+        _advance(node, dt)
+        x = 0.4 * step * dt
+        yaw = 0.5 * step * dt
+        _human(node, x, 0.0, yaw)
+        _robot(node, x, -2.0, -yaw)
+        cmd = _tick(node)
+
+    # Mirrored: robot moves +x (forward) and turns RIGHT (negative yaw rate).
+    assert cmd.linear.x > 0.25
+    assert cmd.angular.z < -0.35
+
+    # Position jump re-anchors and zeroes both linear and yaw feedforward.
+    _advance(node, dt)
+    _human(node, 5.0, 0.0, yaw)
+    assert _velocity(_tick(node)) == [0.0, 0.0, 0.0]

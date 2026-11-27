@@ -200,6 +200,19 @@ class MimicFollower:
         phi = math.atan2(self._normal[1], self._normal[0])
         return target_xy, wrap_angle(2.0 * phi + math.pi - human_yaw)
 
+    def transform_velocity(self, human_vel_xy, human_yaw_rate):
+        """Time derivative of target() for world-frame human velocity & yaw rate."""
+        if not self.active:
+            raise RuntimeError(
+                'MimicFollower.transform_velocity called before capture'
+            )
+        vel = np.asarray(human_vel_xy, dtype=np.float64)
+        yaw_rate = float(human_yaw_rate)
+        if self._normal is None:
+            return self.gain * vel, yaw_rate
+        reflected = vel - 2.0 * float(np.dot(vel, self._normal)) * self._normal
+        return self.gain * reflected, -yaw_rate
+
     def yaw_error(self, target_yaw, robot_yaw):
         """Heading error to turn by, steady across the +-180 degree wrap.
 

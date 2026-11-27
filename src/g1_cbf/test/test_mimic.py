@@ -600,3 +600,19 @@ def test_controlled_joints_are_the_eleven_non_wrist_upper_body_joints():
     assert len(CONTROLLED_JOINTS) == 11
     assert CONTROLLED_JOINT_DEFAULTS.shape == (11,)
     assert not any('wrist' in name for name in CONTROLLED_JOINTS)
+
+
+def test_transform_velocity_mirrors_and_copies_as_target_derivative():
+    # Face-to-face mirror (normal along +x): vx flips, vy kept, yaw rate flips.
+    mirror = MimicFollower(gain=1.5, mirror=True)
+    assert mirror.capture([0.0, 0.0], [2.0, 0.0])
+    vel, yaw_rate = mirror.transform_velocity([0.4, -0.2], 0.6)
+    assert vel == pytest.approx([-0.6, -0.3])
+    assert yaw_rate == pytest.approx(-0.6)
+
+    # Unmirrored: scales linear velocity and keeps yaw rate sign.
+    plain = MimicFollower(gain=2.0, mirror=False)
+    assert plain.capture([0.0, 0.0], [2.0, 0.0])
+    vel, yaw_rate = plain.transform_velocity([0.4, -0.2], 0.6)
+    assert vel == pytest.approx([0.8, -0.4])
+    assert yaw_rate == pytest.approx(0.6)

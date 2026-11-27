@@ -7,6 +7,7 @@ from rclpy.time import Time
 from tf2_ros import Buffer, TransformException
 
 from g1_cbf.human_capsules import (
+    HumanPelvisVelocityTracker,
     capsule_arrays,
     human_data_is_fresh,
     human_data_time,
@@ -343,3 +344,34 @@ def test_torso_capsule_of_the_g1_model_ends_at_the_pelvis():
 
     assert np.hypot(lower[0], lower[1]) < 0.005
     assert abs(lower[2]) < 0.02
+
+
+def test_pelvis_velocity_tracker_filters_holds_repeated_stamps_and_rejects_jumps():
+    tracker = HumanPelvisVelocityTracker(
+        lpf_tau=0.05, decay_tau=0.3, max_speed=1.5, deadband=0.05, max_jump=0.45,
+    )
+    assert tracker.update([[1.0, 0.0]], ['torso'], 1.0).tolist() == [[0.0, 0.0]]
+
+    # Human walks along -x at 0.5 m/s across two advancing stamps.
+    v1 = tracker.update([[0.95, 0.0]], ['torso'], 1.1)
+    assert v1[0, 0] < -0.3
+    assert v1[0, 1] == pytest.approx(0.0)
+
+    # Repeated stamp (60 Hz collider republish) holds velocity without zeroing.
+    v_rep = tracker.update([[0.95, 0.0]], ['torso'], 1.1)
+    np.testing.assert_allclose(v_rep, v1)
+
+    # Decays smoothly while waiting for a newer measurement.
+    decayed = tracker.decayed(v1, 1.4)
+    assert abs(decayed[0, 0]) < abs(v1[0, 0])
+
+    # Jump above max_jump resets that track's velocity to zero.
+    v_jump = tracker.update([[3.0, 0.0]], ['torso'], 1.2)
+    assert v_jump.tolist() == [[0.0, 0.0]]
+
+    # Repeated 'torso' names (crowd sim) still track each human by proximity.
+    tracker.reset()
+    tracker.update([[0.0, 0.0], [2.0, 0.0]], ['torso', 'torso'], 2.0)
+    v_crowd = tracker.update([[0.05, 0.0], [2.0, -0.05]], ['torso', 'torso'], 2.1)
+    assert v_crowd[0, 0] > 0.3
+    assert v_crowd[1, 1] < -0.3

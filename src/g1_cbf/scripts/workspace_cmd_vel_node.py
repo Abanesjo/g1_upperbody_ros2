@@ -69,6 +69,11 @@ AUTHORITY_JOYSTICK = 'joystick'
 AUTHORITY_MIMIC = 'mimic'
 AUTHORITY_CENTER = 'center'
 
+_MIMIC_FF_LPF_TAU = 0.12
+_MIMIC_FF_DECAY_TAU = 0.25
+_MIMIC_FF_LINEAR_DEADBAND = 0.05
+_MIMIC_FF_YAW_DEADBAND = 0.08
+
 SENSOR_QOS = QoSProfile(
     reliability=ReliabilityPolicy.BEST_EFFORT,
     durability=DurabilityPolicy.VOLATILE,
@@ -141,8 +146,10 @@ class WorkspaceCmdVelNode(Node):
         self.declare_parameter('mimic_position_gain', 1.0)
         self.declare_parameter('mimic_kp_linear', 1.5)
         self.declare_parameter('mimic_kd_linear', 0.05)
+        self.declare_parameter('mimic_kff_linear', 0.0)
         self.declare_parameter('mimic_kp_yaw', 1.5)
         self.declare_parameter('mimic_kd_yaw', 0.05)
+        self.declare_parameter('mimic_kff_yaw', 0.0)
         self.declare_parameter('mimic_position_deadzone', 0.05)
         self.declare_parameter('mimic_yaw_deadzone_deg', 5.0)
         self.declare_parameter('mimic_max_jump', 0.5)
@@ -225,6 +232,7 @@ class WorkspaceCmdVelNode(Node):
         self._last_mimic_xy = None
         self._last_mimic_yaw = None
         self._last_mimic_time = None
+        self._reset_human_ff_history()
         self._neutral_ticks_left = 0
         self._neutral_joint_names = []
         self._neutral_positions = []
@@ -295,8 +303,10 @@ class WorkspaceCmdVelNode(Node):
         self._mimic_position_gain = float(value('mimic_position_gain'))
         self._mimic_kp_linear = float(value('mimic_kp_linear'))
         self._mimic_kd_linear = float(value('mimic_kd_linear'))
+        self._mimic_kff_linear = float(value('mimic_kff_linear'))
         self._mimic_kp_yaw = float(value('mimic_kp_yaw'))
         self._mimic_kd_yaw = float(value('mimic_kd_yaw'))
+        self._mimic_kff_yaw = float(value('mimic_kff_yaw'))
         self._mimic_position_deadzone = float(
             value('mimic_position_deadzone')
         )
@@ -355,8 +365,10 @@ class WorkspaceCmdVelNode(Node):
             'tf_stale_timeout_sec': self._tf_stale_timeout_sec,
             'mimic_kp_linear': self._mimic_kp_linear,
             'mimic_kd_linear': self._mimic_kd_linear,
+            'mimic_kff_linear': self._mimic_kff_linear,
             'mimic_kp_yaw': self._mimic_kp_yaw,
             'mimic_kd_yaw': self._mimic_kd_yaw,
+            'mimic_kff_yaw': self._mimic_kff_yaw,
             'mimic_position_deadzone': self._mimic_position_deadzone,
             'mimic_yaw_deadzone_deg': self._mimic_yaw_deadzone,
             'mimic_neutral_publish_sec': self._mimic_neutral_publish_sec,
@@ -733,6 +745,7 @@ class WorkspaceCmdVelNode(Node):
             # heading target keeps following the human's world heading.
             self._mimic.reanchor(human_xy, position)
             self._mimic_reanchor_due = False
+            self._reset_human_ff_history()
             self.get_logger().info(
                 'Mimic re-anchored to the current human and robot positions',
                 throttle_duration_sec=1.0,
@@ -744,6 +757,8 @@ class WorkspaceCmdVelNode(Node):
             )
         target_xy, target_yaw = self._mimic.target(human_xy, human_yaw)
         self._publish_planar_reference(target_xy)
+
+        ff_world, ff_yaw = self._mimic_feedforward(human_xy, human_yaw, now)
 
         velocity_world = np.zeros(2, dtype=np.float64)
         yaw_rate_measured = 0.0
@@ -759,10 +774,11 @@ class WorkspaceCmdVelNode(Node):
         self._last_mimic_time = now
 
         position_error = target_xy - position
-        desired_world = np.zeros(2, dtype=np.float64)
+        desired_world = ff_world.copy()
         if np.linalg.norm(position_error) > self._mimic_position_deadzone:
             desired_world = (
-                self._mimic_kp_linear * position_error
+                desired_world
+                + self._mimic_kp_linear * position_error
                 - self._mimic_kd_linear * velocity_world
             )
         desired_body = limit_planar_velocity(
@@ -774,9 +790,9 @@ class WorkspaceCmdVelNode(Node):
         # Not simply wrapped: near +-180 degrees the follower keeps the turn
         # direction it had, so noise cannot reverse it on every tick.
         yaw_error = self._mimic.yaw_error(target_yaw, yaw)
-        desired_yaw_rate = 0.0
+        desired_yaw_rate = ff_yaw
         if abs(yaw_error) > self._mimic_yaw_deadzone:
-            desired_yaw_rate = (
+            desired_yaw_rate += (
                 self._mimic_kp_yaw * yaw_error
                 - self._mimic_kd_yaw * yaw_rate_measured
             )
@@ -787,6 +803,61 @@ class WorkspaceCmdVelNode(Node):
             desired_yaw_rate, -self._max_angular_z, self._max_angular_z
         ))
         return cmd
+
+    def _mimic_feedforward(self, human_xy, human_yaw, now):
+        kff_lin = getattr(self, '_mimic_kff_linear', 0.0)
+        kff_yaw = getattr(self, '_mimic_kff_yaw', 0.0)
+        if kff_lin <= 0.0 and kff_yaw <= 0.0:
+            return np.zeros(2, dtype=np.float64), 0.0
+
+        stamp = self._human_pose_stamp
+        if stamp != self._last_ff_human_stamp:
+            if self._last_ff_human_time is not None:
+                dt = (now - self._last_ff_human_time).nanoseconds * 1e-9
+                if 1e-4 < dt <= self._human_pose_timeout_sec:
+                    alpha = 1.0 - math.exp(-dt / _MIMIC_FF_LPF_TAU)
+                    raw_vel = (human_xy - self._last_ff_human_xy) / dt
+                    max_lin = max(
+                        self._max_linear_x,
+                        self._max_reverse_x,
+                        self._max_linear_y,
+                    )
+                    vel_norm = float(np.linalg.norm(raw_vel))
+                    if vel_norm > max_lin:
+                        raw_vel = raw_vel * (max_lin / vel_norm)
+                    self._human_vel_world = (
+                        (1.0 - alpha) * self._human_vel_world + alpha * raw_vel
+                    )
+                    raw_yaw_rate = np.clip(
+                        wrap_angle(human_yaw - self._last_ff_human_yaw) / dt,
+                        -self._max_angular_z,
+                        self._max_angular_z,
+                    )
+                    self._human_yaw_rate = (
+                        (1.0 - alpha) * self._human_yaw_rate
+                        + alpha * float(raw_yaw_rate)
+                    )
+                else:
+                    self._human_vel_world = np.zeros(2, dtype=np.float64)
+                    self._human_yaw_rate = 0.0
+            self._last_ff_human_stamp = stamp
+            self._last_ff_human_time = now
+            self._last_ff_human_xy = human_xy.copy()
+            self._last_ff_human_yaw = float(human_yaw)
+
+        decay = 1.0
+        if self._last_ff_human_time is not None:
+            age = (now - self._last_ff_human_time).nanoseconds * 1e-9
+            if age > 0.0:
+                decay = math.exp(-age / _MIMIC_FF_DECAY_TAU)
+        ff_world, ff_yaw = self._mimic.transform_velocity(
+            self._human_vel_world * decay, self._human_yaw_rate * decay,
+        )
+        if np.linalg.norm(ff_world) < _MIMIC_FF_LINEAR_DEADBAND:
+            ff_world = np.zeros(2, dtype=np.float64)
+        if abs(ff_yaw) < _MIMIC_FF_YAW_DEADBAND:
+            ff_yaw = 0.0
+        return kff_lin * ff_world, kff_yaw * ff_yaw
 
     def _center_command(self, position, yaw):
         now = self.get_clock().now()
@@ -874,6 +945,15 @@ class WorkspaceCmdVelNode(Node):
         self._last_mimic_xy = None
         self._last_mimic_yaw = None
         self._last_mimic_time = None
+        self._reset_human_ff_history()
+
+    def _reset_human_ff_history(self):
+        self._last_ff_human_stamp = None
+        self._last_ff_human_time = None
+        self._last_ff_human_xy = None
+        self._last_ff_human_yaw = None
+        self._human_vel_world = np.zeros(2, dtype=np.float64)
+        self._human_yaw_rate = 0.0
 
     def _publish_neutral_upper_body(self):
         """After mimic ends, hand the upper body back at the default pose."""

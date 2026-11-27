@@ -207,8 +207,10 @@ def _node(cbf=None, pose=None, now=5.0, command=(0.5, 0.0)):
     node._tf_stale_timeout_sec = 0.5
     node._human_timeout_sec = 0.5
     node._human_pelvis_xy = None
+    node._human_pelvis_vel = None
     node._human_torso_radii = None
     node._human_mask = None
+    node._human_vel_tracker = None
     node._last_human_time = None
     node._pelvis_position = None
     node._pelvis_quat = None
@@ -389,10 +391,12 @@ def test_pelvis_xy_from_tf_is_the_solver_state():
     assert np.asarray(center) == pytest.approx([0.0, 0.0])
     assert float(circle_radius) == WORLD_CIRCLE_RADIUS
     assert float(pelvis_radius) == PELVIS_COLLIDER_RADIUS
-    human_xy, human_radii, human_mask = solver_calls[0][7:]
+    human_xy, human_radii, human_mask, human_vel = solver_calls[0][7:]
     assert np.asarray(human_xy).shape == (N_SLOTS, 2)
     assert np.asarray(human_radii).shape == (N_SLOTS,)
     assert not np.asarray(human_mask).any()
+    assert np.asarray(human_vel).shape == (N_SLOTS, 2)
+    assert not np.asarray(human_vel).any()
 
 
 def test_node_filters_without_joint_states(cbf):
@@ -639,13 +643,17 @@ def test_params_yaml_draws_the_disc_the_qp_uses():
     params = yaml.safe_load(
         (Path(__file__).parents[1] / 'config' / 'params.yaml').read_text()
     )
+    upper = params['g1_cbf_node']['ros__parameters']
     qp = params['cmd_vel_cbf_node']['ros__parameters']
     viz = params['g1_cbf_viz_node']['ros__parameters']
+    circle = params['pelvis_circle_publisher_node']['ros__parameters']
 
     # The values themselves are tuned on the robot, so only what must hold
     # between them is checked: the drawn disc is the QP's, and the disc and
     # the margin leave room inside the workspace circle.
     assert viz['pelvis_collider_radius'] == qp['pelvis_collider_radius']
+    assert circle['world_circle_radius'] == qp['world_circle_radius']
+    assert upper['base_yaw_cbf'] == qp['base_yaw_cbf']
     assert qp['world_circle_radius'] - qp['workspace_margin'] > 0.0
     assert qp['external_gamma'] > 0.0
     # Neither node reads these any more; a leftover line would look like a
@@ -653,6 +661,26 @@ def test_params_yaml_draws_the_disc_the_qp_uses():
     for section in (qp, viz):
         assert 'head_collider_radius' not in section
         assert 'state_timeout_sec' not in section
+
+
+def test_approaching_human_triggers_proactive_retreat_and_receding_never_relaxes(
+        cbf):
+    # Robot at origin, human right on the clearance boundary (0.5 m ahead).
+    # Stationary human allows vx <= 0; approaching at -0.4 m/s forces vx <= -0.4.
+    node = _node(cbf, _pose(xy=(0.0, 0.0)), command=(0.5, 0.0))
+    node._human_colliders_cb(_colliders([_human(CLEARANCE, 0.0)]))
+    vel = np.zeros((N_SLOTS, 2), dtype=np.float64)
+    vel[0] = [-0.4, 0.0]
+    node._human_pelvis_vel = vel
+    vx_approach, _ = _tick_linear(node)
+    assert vx_approach == pytest.approx(-0.4, abs=QP_TOL)
+
+    # Human receding at +0.4 m/s must NOT relax the static barrier (vx <= 0).
+    node._cmd_pub = _Publisher()
+    vel[0] = [0.4, 0.0]
+    node._human_pelvis_vel = vel
+    vx_recede, _ = _tick_linear(node)
+    assert vx_recede == pytest.approx(0.0, abs=QP_TOL)
 
 
 def _yaw_tick_node(yaw_rate_safe, received_at, base_yaw_cbf=True):

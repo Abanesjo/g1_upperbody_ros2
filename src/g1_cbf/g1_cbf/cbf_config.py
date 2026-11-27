@@ -441,6 +441,7 @@ class G1CmdVelCBFConfig(CBFConfig):
         lin_vel_y_limits: list = None,
         solver_tol: float = 1e-3,
         workspace_margin: float = 0.4,
+        human_vel_gain: float = 1.0,
     ):
         if external_gamma <= 0.0:
             raise ValueError('external_gamma must be positive')
@@ -448,6 +449,8 @@ class G1CmdVelCBFConfig(CBFConfig):
             raise ValueError('external_margin_phi must be non-negative')
         if workspace_margin < 0.0:
             raise ValueError('workspace_margin must be non-negative')
+        if not np.isfinite(human_vel_gain) or human_vel_gain < 0.0:
+            raise ValueError('human_vel_gain must be finite and non-negative')
 
         lin_vel_x_limits = lin_vel_x_limits or [-0.5, 1.0]
         lin_vel_y_limits = lin_vel_y_limits or [-0.5, 0.5]
@@ -461,6 +464,7 @@ class G1CmdVelCBFConfig(CBFConfig):
         self.external_gamma = external_gamma
         self.external_margin_phi = external_margin_phi
         self.workspace_margin = workspace_margin
+        self.human_vel_gain = float(human_vel_gain)
         self.num_human_barriers = N_HUMAN_PELVIS_SLOTS
         self.alpha_gains = external_gamma * jnp.ones(
             1 + self.num_human_barriers,
@@ -474,6 +478,7 @@ class G1CmdVelCBFConfig(CBFConfig):
         dummy_human_pelvis_xy = jnp.zeros((self.num_human_barriers, 2))
         dummy_human_torso_radii = jnp.zeros(self.num_human_barriers)
         dummy_human_mask = jnp.zeros(self.num_human_barriers, dtype=bool)
+        dummy_human_pelvis_vel = jnp.zeros((self.num_human_barriers, 2))
 
         super().__init__(
             n=2,
@@ -492,6 +497,7 @@ class G1CmdVelCBFConfig(CBFConfig):
                 dummy_human_pelvis_xy,
                 dummy_human_torso_radii,
                 dummy_human_mask,
+                dummy_human_pelvis_vel,
             ),
         )
 
@@ -511,7 +517,8 @@ class G1CmdVelCBFConfig(CBFConfig):
 
     def h_1(self, z, pelvis_quat, workspace_center_xy,
             world_circle_radius, pelvis_collider_radius, cbf_enabled,
-            human_pelvis_xy, human_torso_radii, human_mask, **kwargs):
+            human_pelvis_xy, human_torso_radii, human_mask,
+            human_pelvis_vel=None, **kwargs):
         """Barrier values: the workspace row, then one row per human slot.
 
         Args:
@@ -525,10 +532,12 @@ class G1CmdVelCBFConfig(CBFConfig):
             human_pelvis_xy: (N_HUMAN_PELVIS_SLOTS, 2) pelvis XY per human.
             human_torso_radii: (N_HUMAN_PELVIS_SLOTS,) torso capsule radii.
             human_mask: (N_HUMAN_PELVIS_SLOTS,) True for the slots in use.
+            human_pelvis_vel: optional (N_HUMAN_PELVIS_SLOTS, 2) world XY
+                velocities; consumed by dh_dt, not h_1.
 
         A row that is off returns 1.0.
         """
-        del pelvis_quat
+        del pelvis_quat, human_pelvis_vel
         world_safe_radius = world_circle_radius - self.workspace_margin
         world_phi = (
             world_safe_radius ** 2
@@ -550,6 +559,25 @@ class G1CmdVelCBFConfig(CBFConfig):
             jnp.array([jnp.where(cbf_enabled, world_phi, 1.0)]),
             human_phi,
         ])
+
+    def dh_dt(self, z, pelvis_quat, workspace_center_xy,
+              world_circle_radius, pelvis_collider_radius, cbf_enabled,
+              human_pelvis_xy, human_torso_radii, human_mask,
+              human_pelvis_vel=None, **kwargs):
+        """Conservative moving-human term <= 0: approaching tightens, receding never relaxes."""
+        del (
+            pelvis_quat, workspace_center_xy, world_circle_radius,
+            pelvis_collider_radius, human_torso_radii, kwargs,
+        )
+        if human_pelvis_vel is None:
+            return jnp.zeros(1 + self.num_human_barriers, dtype=z.dtype)
+        raw = -2.0 * self.human_vel_gain * jnp.sum(
+            (z[None, :] - human_pelvis_xy) * human_pelvis_vel, axis=1,
+        )
+        human_term = jnp.where(
+            cbf_enabled & human_mask, jnp.minimum(raw, 0.0), 0.0,
+        )
+        return jnp.concatenate([jnp.array([0.0], dtype=z.dtype), human_term])
 
     def alpha(self, h, *args, **kwargs):
         return self.alpha_gains * h

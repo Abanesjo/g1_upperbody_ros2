@@ -1,5 +1,7 @@
 """Validation, TF conversion and pelvis extraction for human capsules."""
 
+import math
+
 import numpy as np
 from rclpy.duration import Duration
 from rclpy.time import Time
@@ -7,6 +9,11 @@ from rclpy.time import Time
 from g1_cbf_msg.msg import Capsule, CapsuleArray
 
 TORSO_CAPSULE_NAME = 'torso'
+_VEL_LPF_TAU = 0.15
+_VEL_DECAY_TAU = 0.30
+_VEL_MAX_SPEED = 1.5
+_VEL_DEADBAND = 0.05
+_VEL_MAX_JUMP = 0.45
 
 
 def capsule_arrays(msg, target_frame, tf_buffer):
@@ -84,6 +91,12 @@ def human_pelvis_circles(names, endpoints, radii):
         pelvis_xy (h, 2) and torso_radii (h,), in message order. Both are
         empty when no capsule is a torso.
     """
+    pelvis_xy, torso_radii, _ = human_pelvis_tracks(names, endpoints, radii)
+    return pelvis_xy, torso_radii
+
+
+def human_pelvis_tracks(names, endpoints, radii):
+    """Like human_pelvis_circles, also returning each torso capsule's name."""
     endpoints = np.asarray(endpoints, dtype=np.float64).reshape(-1, 2, 3)
     radii = np.asarray(radii, dtype=np.float64).reshape(-1)
     if len(names) != len(radii) or len(endpoints) != len(radii):
@@ -93,7 +106,148 @@ def human_pelvis_circles(names, endpoints, radii):
     torso_endpoints = endpoints[torso]
     lower = np.argmin(torso_endpoints[:, :, 2], axis=1)
     pelvis_xy = torso_endpoints[np.arange(len(torso)), lower, :2]
-    return pelvis_xy, radii[torso]
+    torso_names = [str(names[int(i)]) for i in torso]
+    return pelvis_xy, radii[torso], torso_names
+
+
+class HumanPelvisVelocityTracker:
+    """Filtered planar velocity per human pelvis from /human/colliders updates.
+
+    Only differentiates when measurement time strictly advances, so republished
+    colliders with repeated stamps hold and gently decay their velocity.
+    """
+
+    def __init__(
+        self,
+        lpf_tau=_VEL_LPF_TAU,
+        decay_tau=_VEL_DECAY_TAU,
+        max_speed=_VEL_MAX_SPEED,
+        deadband=_VEL_DEADBAND,
+        max_jump=_VEL_MAX_JUMP,
+        timeout_sec=0.5,
+    ):
+        self._lpf_tau = float(lpf_tau)
+        self._decay_tau = float(decay_tau)
+        self._max_speed = float(max_speed)
+        self._deadband = float(deadband)
+        self._max_jump = float(max_jump)
+        self._timeout_sec = float(timeout_sec)
+        self._prev_time_sec = None
+        self._prev_xy = np.zeros((0, 2), dtype=np.float64)
+        self._prev_names = []
+        self._prev_vel = np.zeros((0, 2), dtype=np.float64)
+
+    def reset(self):
+        self._prev_time_sec = None
+        self._prev_xy = np.zeros((0, 2), dtype=np.float64)
+        self._prev_names = []
+        self._prev_vel = np.zeros((0, 2), dtype=np.float64)
+
+    def update(self, pelvis_xy, names, time_sec):
+        """Return (h, 2) filtered world-frame velocities for this update."""
+        pelvis_xy = np.asarray(pelvis_xy, dtype=np.float64).reshape(-1, 2)
+        names = [str(name) for name in names]
+        time_sec = float(time_sec)
+        count = len(pelvis_xy)
+        if count == 0:
+            self.reset()
+            return np.zeros((0, 2), dtype=np.float64)
+
+        if self._prev_time_sec is None or len(self._prev_xy) == 0:
+            self._store(pelvis_xy, names, np.zeros((count, 2)), time_sec)
+            return self._prev_vel.copy()
+
+        dt = time_sec - self._prev_time_sec
+        if dt < 0.0 or (self._timeout_sec > 0.0 and dt > self._timeout_sec):
+            self._store(pelvis_xy, names, np.zeros((count, 2)), time_sec)
+            return self._prev_vel.copy()
+        if dt <= 1e-4:
+            # Repeated stamp (e.g. 60 Hz collider republish of 30 Hz skeleton).
+            return self._match_existing(pelvis_xy, names)
+
+        alpha = 1.0 - math.exp(-dt / self._lpf_tau)
+        matched = self._match_indices(pelvis_xy, names)
+        velocities = np.zeros((count, 2), dtype=np.float64)
+        for idx, prev_idx in enumerate(matched):
+            if prev_idx is None:
+                continue
+            disp = pelvis_xy[idx] - self._prev_xy[prev_idx]
+            if float(np.linalg.norm(disp)) > self._max_jump:
+                continue
+            vel = (1.0 - alpha) * self._prev_vel[prev_idx] + alpha * (disp / dt)
+            speed = float(np.linalg.norm(vel))
+            if speed > self._max_speed:
+                vel = vel * (self._max_speed / speed)
+            velocities[idx] = vel
+
+        self._store(pelvis_xy, names, velocities, time_sec)
+        return self._apply_deadband(velocities)
+
+    def decayed(self, vel_padded, now_sec):
+        """Decay padded velocities while no newer collider stamp has arrived."""
+        if self._prev_time_sec is None or self._decay_tau <= 0.0:
+            return vel_padded
+        age = float(now_sec) - self._prev_time_sec
+        if age <= 0.0:
+            return vel_padded
+        return vel_padded * math.exp(-age / self._decay_tau)
+
+    def _store(self, pelvis_xy, names, velocities, time_sec):
+        self._prev_xy = pelvis_xy.copy()
+        self._prev_names = list(names)
+        self._prev_vel = velocities.copy()
+        self._prev_time_sec = time_sec
+
+    def _match_existing(self, pelvis_xy, names):
+        matched = self._match_indices(pelvis_xy, names)
+        out = np.zeros((len(pelvis_xy), 2), dtype=np.float64)
+        for idx, prev_idx in enumerate(matched):
+            if prev_idx is not None:
+                out[idx] = self._prev_vel[prev_idx]
+        return self._apply_deadband(out)
+
+    def _match_indices(self, pelvis_xy, names):
+        # Match unique names directly (body7/torso); fall back to nearest
+        # unmatched track within max_jump for repeated 'torso' crowd labels.
+        prev_counts = {}
+        for name in self._prev_names:
+            prev_counts[name] = prev_counts.get(name, 0) + 1
+        curr_counts = {}
+        for name in names:
+            curr_counts[name] = curr_counts.get(name, 0) + 1
+        unique_prev = {
+            name: i for i, name in enumerate(self._prev_names)
+            if prev_counts[name] == 1
+        }
+        matched = [None] * len(names)
+        used = set()
+        for idx, name in enumerate(names):
+            if curr_counts[name] == 1 and name in unique_prev:
+                p_idx = unique_prev[name]
+                matched[idx] = p_idx
+                used.add(p_idx)
+        for idx in range(len(names)):
+            if matched[idx] is not None:
+                continue
+            best_idx = None
+            best_dist = self._max_jump
+            for p_idx in range(len(self._prev_xy)):
+                if p_idx in used:
+                    continue
+                dist = float(np.linalg.norm(pelvis_xy[idx] - self._prev_xy[p_idx]))
+                if dist <= best_dist:
+                    best_dist = dist
+                    best_idx = p_idx
+            if best_idx is not None:
+                matched[idx] = best_idx
+                used.add(best_idx)
+        return matched
+
+    def _apply_deadband(self, velocities):
+        if self._deadband <= 0.0 or len(velocities) == 0:
+            return velocities.copy()
+        speeds = np.linalg.norm(velocities, axis=1)
+        return np.where(speeds[:, None] >= self._deadband, velocities, 0.0)
 
 
 def pad_human_pelvis_circles(pelvis_xy, torso_radii, slot_count):
