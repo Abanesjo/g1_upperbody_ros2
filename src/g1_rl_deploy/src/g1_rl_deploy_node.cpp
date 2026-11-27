@@ -14,6 +14,7 @@
 #include "sensor_msgs/msg/joint_state.hpp"
 #include "sensor_msgs/msg/imu.hpp"
 #include "geometry_msgs/msg/twist.hpp"
+#include "std_msgs/msg/string.hpp"
 
 static constexpr int NUM_MOTOR = 29;
 static constexpr int NUM_ACTION = 29;  // policy model output dimension
@@ -30,11 +31,23 @@ static PolicyType PolicyTypeFromString(const std::string& policy_type) {
     if (policy_type == "mlp" || policy_type == "MLP") {
         return PolicyType::kMlp;
     }
-    if (policy_type == "gru_mlp" || policy_type == "GRU_MLP") {
+    if (policy_type == "gru_mlp" || policy_type == "GRU_MLP" ||
+        policy_type == "gru" || policy_type == "GRU") {
         return PolicyType::kGruMlp;
     }
     throw std::runtime_error(
-        "policy_type must be 'mlp' or 'gru_mlp', got '" + policy_type + "'");
+        "policy_type must be 'mlp', 'gru', or 'gru_mlp', got '" + policy_type + "'");
+}
+
+static std::string HandTypeFromString(const std::string& hand_type) {
+    if (hand_type == "default" || hand_type == "DEFAULT") {
+        return "default";
+    }
+    if (hand_type == "inspire" || hand_type == "INSPIRE") {
+        return "inspire";
+    }
+    throw std::runtime_error(
+        "hand_type must be 'default' or 'inspire' for g1_rl_deploy_node, got '" + hand_type + "'");
 }
 
 static const char* PolicyTypeName(PolicyType policy_type) {
@@ -279,11 +292,17 @@ public:
                        running_policy_(false), state_received_(false) {
 
         // Declare parameters
-        this->declare_parameter<std::string>("policy_type", "mlp");
-        this->declare_parameter<std::string>("policy_paths.mlp",
-            "/workspace/ros2_ws/install/g1_rl_deploy/share/g1_rl_deploy/models_rubber/mlp/policy.onnx");
-        this->declare_parameter<std::string>("policy_paths.gru_mlp",
-            "/workspace/ros2_ws/install/g1_rl_deploy/share/g1_rl_deploy/models_rubber/gru_mlp/policy.onnx");
+        this->declare_parameter<std::string>("policy_type", "gru_mlp");
+        this->declare_parameter<std::string>("hand_type", "default");
+        this->declare_parameter<std::string>("policy_path", "");
+        this->declare_parameter<std::string>("policy_paths.gru_mlp.default",
+            "/workspace/ros2_ws/install/g1_rl_deploy/share/g1_rl_deploy/models_isaaclab/g1_vel_gru_default/policy.onnx");
+        this->declare_parameter<std::string>("policy_paths.gru_mlp.inspire",
+            "/workspace/ros2_ws/install/g1_rl_deploy/share/g1_rl_deploy/models_isaaclab/g1_vel_gru_inspire/policy.onnx");
+        this->declare_parameter<std::string>("policy_paths.mlp.default",
+            "/workspace/ros2_ws/install/g1_rl_deploy/share/g1_rl_deploy/models_isaaclab/g1_vel_mlp_default/policy.onnx");
+        this->declare_parameter<std::string>("policy_paths.mlp.inspire",
+            "/workspace/ros2_ws/install/g1_rl_deploy/share/g1_rl_deploy/models_isaaclab/g1_vel_mlp_inspire/policy.onnx");
         this->declare_parameter<double>("control_dt", 0.02);
         this->declare_parameter<double>("standup_duration", 3.0);
         this->declare_parameter<double>("gait_period", 0.6);
@@ -314,10 +333,12 @@ public:
         // Read parameters
         const std::string policy_type_param = this->get_parameter("policy_type").as_string();
         policy_type_ = PolicyTypeFromString(policy_type_param);
-        const std::string model_path = this->get_parameter(
-            policy_type_ == PolicyType::kMlp
-                ? "policy_paths.mlp"
-                : "policy_paths.gru_mlp").as_string();
+        const std::string hand_type = HandTypeFromString(this->get_parameter("hand_type").as_string());
+        std::string model_path = this->get_parameter("policy_path").as_string();
+        if (model_path.empty()) {
+            const std::string key = std::string("policy_paths.") + PolicyTypeName(policy_type_) + "." + hand_type;
+            model_path = this->get_parameter(key).as_string();
+        }
         control_dt_ = this->get_parameter("control_dt").as_double();
         standup_duration_ = this->get_parameter("standup_duration").as_double();
         gait_period_ = this->get_parameter("gait_period").as_double();
@@ -388,6 +409,10 @@ public:
             "/upper_body_targets", qos,
             [this](const sensor_msgs::msg::JointState::SharedPtr msg) { UpperBodyCallback(msg); });
 
+        orchestrator_state_sub_ = this->create_subscription<std_msgs::msg::String>(
+            "/orchestrator/state", rclcpp::QoS(1).transient_local(),
+            [this](const std_msgs::msg::String::SharedPtr msg) { OrchestratorStateCallback(msg); });
+
         // Publisher: all 29 joint commands
         joint_cmd_pub_ = this->create_publisher<sensor_msgs::msg::JointState>(
             "/joint_commands", qos);
@@ -451,6 +476,24 @@ private:
         }
     }
 
+    void OrchestratorStateCallback(const std_msgs::msg::String::SharedPtr msg) {
+        orchestrator_seen_ = true;
+        const bool in_control = (msg->data == "control");
+        if (in_control != orchestrator_in_control_) {
+            orchestrator_in_control_ = in_control;
+            if (!in_control) {
+                ResetPolicyState();
+            }
+        }
+    }
+
+    void ResetPolicyState() {
+        policy_->ResetHiddenState();
+        std::fill(last_action_.begin(), last_action_.end(), 0.0f);
+        global_phase_ = 0.0f;
+        running_policy_ = false;
+    }
+
     void Control() {
         if (!state_received_) return;
 
@@ -459,8 +502,18 @@ private:
 
         time_ += control_dt_;
 
-        if (time_ < standup_duration_) {
-            // Standup: publish all 29 joints interpolating to default
+        // When the orchestrator is present, hold the policy idle (and keep GRU hidden state /
+        // last_action reset) outside "control" mode so it never winds up open-loop in neutral.
+        // Still publish default_pos_ so orchestrator sees /joint_commands before entering control.
+        if (orchestrator_seen_ && !orchestrator_in_control_) {
+            cmd.name.assign(JOINT_NAMES.begin(), JOINT_NAMES.end());
+            cmd.position.assign(default_pos_.begin(), default_pos_.end());
+            joint_cmd_pub_->publish(cmd);
+            return;
+        }
+
+        if (!orchestrator_seen_ && time_ < standup_duration_) {
+            // Standalone standup: interpolate to default pose
             cmd.name.assign(JOINT_NAMES.begin(), JOINT_NAMES.end());
             cmd.position.resize(NUM_MOTOR, 0.0);
             float ratio = std::clamp(static_cast<float>(time_ / standup_duration_), 0.0f, 1.0f);
@@ -476,8 +529,8 @@ private:
             }
         } else {
             if (!running_policy_) {
+                ResetPolicyState();
                 running_policy_ = true;
-                policy_->ResetHiddenState();
                 RCLCPP_INFO(
                     this->get_logger(), "Phase 2: policy active; waist/upper-body authority: %s",
                     wbc_ ? "policy" : "PD targets (wrists held at their targets)");
@@ -560,6 +613,7 @@ private:
     rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr imu_sub_;
     rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr cmd_vel_sub_;
     rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr upper_body_sub_;
+    rclcpp::Subscription<std_msgs::msg::String>::SharedPtr orchestrator_state_sub_;
     rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr joint_cmd_pub_;
     rclcpp::TimerBase::SharedPtr control_timer_;
 
@@ -581,6 +635,8 @@ private:
     float global_phase_;
     bool running_policy_;
     bool state_received_;
+    bool orchestrator_seen_{false};
+    bool orchestrator_in_control_{false};
     std::array<float, NUM_MOTOR> motor_q_ = {};
     std::array<float, NUM_MOTOR> motor_dq_ = {};
     std::array<float, 4> imu_quat_ = {};

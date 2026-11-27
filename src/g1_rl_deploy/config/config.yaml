@@ -1,53 +1,24 @@
-# G1 Joint Index Map (motor_state[i] / motor_cmd[i] in LowState/LowCmd)
-#
-#  0  left_hip_pitch          6  right_hip_pitch
-#  1  left_hip_roll           7  right_hip_roll
-#  2  left_hip_yaw            8  right_hip_yaw
-#  3  left_knee               9  right_knee
-#  4  left_ankle_pitch       10  right_ankle_pitch
-#  5  left_ankle_roll        11  right_ankle_roll
-#
-# 12  waist_yaw            C
-# 13  waist_roll           C
-# 14  waist_pitch          C
-#
-# 15  left_shoulder_pitch  C  22  right_shoulder_pitch  C
-# 16  left_shoulder_roll   C  23  right_shoulder_roll   C
-# 17  left_shoulder_yaw    C  24  right_shoulder_yaw    C
-# 18  left_elbow           C  25  right_elbow           C
-# 19  left_wrist_roll      P  26  right_wrist_roll      P
-# 20  left_wrist_pitch     P  27  right_wrist_pitch     P
-# 21  left_wrist_yaw       P  28  right_wrist_yaw       P
-#
-# The policy still outputs 29 actions. With wbc=false g1_rl_deploy_node
-# overrides all 17 upper-body joints with PD targets, as MJLab's "pd" upper-body
-# mode does in training: C-marked joints follow the CBF-filtered
-# /upper_body_targets, and P-marked wrists, which the CBF does not publish, hold
-# their default pose. Each target is clamped to the measured position
-# +- upper_body_max_delta. All 17 targets are fed as observations in MJLab
-# order. A policy trained in MJLab's "policy" mode needs wbc=true instead.
-# C = CBF/manual controlled (11), P = held at the default pose (wrists).
-
 g1_rl_deploy_node:
-  ros__parameters: 
-    policy_type: mlp #mlp or gru_mlp
+  ros__parameters:
+    policy_type: gru_mlp  # gru_mlp (or gru) / mlp
+    hand_type: default    # default / inspire
+    policy_path: ""       # optional direct override
     policy_paths:
-      mlp: /workspace/ros2_ws/install/g1_rl_deploy/share/g1_rl_deploy/models_rubber/mlp/policy.onnx
-      # IsaacLab PD-mode policy, for wbc:=false; models_isaaclab/gru_mlp_policy/policy.onnx is the wbc:=true one
-      gru_mlp: /workspace/ros2_ws/install/g1_rl_deploy/share/g1_rl_deploy/models_isaaclab/gru_mlp_pd/policy.onnx
+      gru_mlp:
+        default: /workspace/ros2_ws/install/g1_rl_deploy/share/g1_rl_deploy/models_isaaclab/g1_vel_gru_default/policy.onnx
+        inspire: /workspace/ros2_ws/install/g1_rl_deploy/share/g1_rl_deploy/models_isaaclab/g1_vel_gru_inspire/policy.onnx
+      mlp:
+        default: /workspace/ros2_ws/install/g1_rl_deploy/share/g1_rl_deploy/models_isaaclab/g1_vel_mlp_default/policy.onnx
+        inspire: /workspace/ros2_ws/install/g1_rl_deploy/share/g1_rl_deploy/models_isaaclab/g1_vel_mlp_inspire/policy.onnx
 
-    # Timing
-    control_dt: 0.02        # 50 Hz policy inference
-    standup_duration: 3.0   # seconds to interpolate to home pose
-    gait_period: 0.6        # phase oscillator period (seconds)
-    wbc: false              # false preserves PD upper-body override
-    upper_body_max_delta: 1.5  # [rad], MJLab max_command_delta_from_current
+    # Timing & PD upper-body override (matches g1_vel_isaaclab soft_flooring)
+    control_dt: 0.02
+    standup_duration: 3.0
+    gait_period: 0.6
+    wbc: false
+    upper_body_max_delta: 1.5
 
-    # Range of the 17 upper-body commands (MJLab order: waist yaw/roll/pitch,
-    # left shoulder pitch/roll/yaw, elbow, wrist roll/pitch/yaw, then right).
-    # MJLab UPPER_BODY_JOINT_RANGES: 80% of the joint limits, wrists fixed at 0.
-    # Commands are clamped to it before they enter the observation and the PD
-    # override; the policy has never seen anything outside it.
+    # Upper-body command limits (80% of real limits; wrists fixed at 0)
     upper_body_command_limits:
       lower: [-2.0944, -0.416, -0.416,
               -2.47136, -1.27056, -2.0944, -0.83776, 0.0, 0.0, 0.0,
@@ -56,24 +27,20 @@ g1_rl_deploy_node:
               2.13632, 1.8012, 2.0944, 1.67552, 0.0, 0.0, 0.0,
               2.13632, 1.27056, 2.0944, 1.67552, 0.0, 0.0, 0.0]
 
-    # Velocity command limits: the range the IsaacLab policies trained on. Their
-    # env.yaml lists x -1..2 and y +-1 m/s, but that curriculum stage starts at
-    # iteration 15000, after the deployed checkpoint 14000.
     cmd_vel_limits:
       lin_vel_x: [-0.5, 1.0]
       lin_vel_y: [-0.5, 0.5]
       ang_vel_z: [-1.0, 1.0]
 
-    # Default joint positions (MJLab home pose) — all 29 DOF
-    default_joint_pos: [-0.1, 0.0, 0.0, 0.3, -0.2, 0.0,     # left leg
-                        -0.1, 0.0, 0.0, 0.3, -0.2, 0.0,      # right leg
-                         0.0, 0.0, 0.0,                        # waist
-                         0.35, 0.18, 0.0, 0.87, 0.0, 0.0, 0.0, # left arm
-                         0.35,-0.18, 0.0, 0.87, 0.0, 0.0, 0.0] # right arm
+    default_joint_pos: [-0.1, 0.0, 0.0, 0.3, -0.2, 0.0,
+                        -0.1, 0.0, 0.0, 0.3, -0.2, 0.0,
+                         0.0, 0.0, 0.0,
+                         0.35, 0.18, 0.0, 0.87, 0.0, 0.0, 0.0,
+                         0.35,-0.18, 0.0, 0.87, 0.0, 0.0, 0.0]
 
-    # Per-joint action scale for the 29-output MJLab policy.
-    action_scale: [0.5475464630, 0.3506614664, 0.5475464630, 0.3506614664, 0.4385773139, 0.4385773139,   # left leg
-                   0.5475464630, 0.3506614664, 0.5475464630, 0.3506614664, 0.4385773139, 0.4385773139,   # right leg
-                   0.5475464630, 0.4385964912, 0.4385964912,                                             # waist
-                   0.4385773139, 0.4385773139, 0.4385773139, 0.4385773139, 0.4385773139, 0.0745008703, 0.0745008703, # left arm
-                   0.4385773139, 0.4385773139, 0.4385773139, 0.4385773139, 0.4385773139, 0.0745008703, 0.0745008703] # right arm
+    # Matches g1_vel_isaaclab G1_ACTION_SCALE (legs unchanged; upper body overridden by PD when wbc=false)
+    action_scale: [0.5475464630, 0.3506614664, 0.5475464630, 0.3506614664, 0.4385773139, 0.4385773139,
+                   0.5475464630, 0.3506614664, 0.5475464630, 0.3506614664, 0.4385773139, 0.4385773139,
+                   0.2200000000, 0.1250000000, 0.1250000000,
+                   0.1041666667, 0.1041666667, 0.1041666667, 0.1041666667, 0.4385773139, 0.0745008703, 0.0745008703,
+                   0.1041666667, 0.1041666667, 0.1041666667, 0.1041666667, 0.4385773139, 0.0745008703, 0.0745008703]
