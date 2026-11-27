@@ -16,11 +16,7 @@ This is designed to work with the unitree mujoco simulator. Please use the fork 
 [https://github.com/Abanesjo/unitree_mujoco](https://github.com/Abanesjo/unitree_mujoco)
 
 ### Remote Controller
-For safety especially when integrating with the real robot, the project is designed to work with a controller. This project is specifically calibrated for the Logitech F710 gamepad.
-
-<p align="center">
-    <img src="docs/logitech.png" width="300"/>
-</p>
+Logitech F710 gamepad in **X-Input mode** (switch set to `X`). See [Controls](#controls).
 
 ## Usage
 
@@ -66,70 +62,69 @@ This will give you access to the workspace within the container. The container a
 tmux
 ```
 
-The ROS nodes communicate over Zenoh (`rmw_zenoh_cpp`) and only find each other through a Zenoh router. Start one in its own terminal within the container and keep it running:
+## Controls
 
-```
+![Logitech F710 Controls (X-Input)](docs/f710_controls.png)
+
+## Command Guide
+
+Run all commands inside the `g1_upperbody_ros2` container (e.g. in separate `tmux` panes).
+
+### 0. Zenoh Router (required once per session)
+```bash
 ros2 run rmw_zenoh_cpp rmw_zenohd
 ```
 
-The router reads its configuration from `src/RMW_ZENOH_ROUTER_CONFIG.json5`. With the router running, execute the following commands to test the functionality. 
-
-### Motion from data
-
-In one terminal within the container: 
-```
-ros2 launch g1_cbf bringup.launch.xml rviz:=true simulator:=true
-```
-
-To run on the simulator's clock (`use_sim_time:=true`, which the workspace and human-avoidance features need for the `world → pelvis` transform), start the simulator's clock and pelvis pose first, in a terminal of its own:
-```
+### 1. Simulation + Virtual Humans (sim clock)
+```bash
+# Pane 1: sim clock & pelvis odometry
 ros2 launch g1_navigation odom_simulation.launch.xml
-ros2 launch g1_cbf bringup.launch.xml rviz:=true simulator:=true use_sim_time:=true
+
+# Pane 2: robot bringup
+ros2 launch g1_cbf bringup.launch.xml simulator:=true rviz:=true use_sim_time:=true
+
+# Pane 3: manual human(s) OR autonomous crowd
+ros2 launch g1_human g1_human_manual.launch.py use_sim_time:=true
+# ros2 launch g1_human g1_human_manual.launch.py num_humans:=3 use_sim_time:=true
+# ros2 launch g1_human g1_human_crowd.launch.xml num_humans:=20 use_sim_time:=true
 ```
 
-The launch files assume the stock rubber hands (`hand_type:=default`, with `robot: "g1"` in the simulator's `config.yaml`). For a robot with Inspire or Dex3 hands, add `hand_type:=inspire` or `hand_type:=dex` (and set `robot: "g1_inspire"` or `robot: "g1_dex"` in the simulator's `config.yaml`).
+![RViz](docs/rviz.png)
 
-Only the bridge node talks to the simulator or the robot, and it does so with `unitree_sdk2` directly. With `simulator:=true` it expects the simulator on the loopback interface of this machine (`interface: "lo"` and `domain_id: 0` in the simulator's `config.yaml`). For the real robot, leave out `simulator:=true` and pass the network interface that is connected to the robot, for example `network_interface:=enp130s0`.
+### 2. Simulation + Real ZED 2i (wall clock)
+```bash
+# Pane 1: pelvis odometry on wall clock + ZED skeleton viz
+ros2 launch g1_navigation odom_simulation.launch.xml use_sim_time:=false
 
-And in another terminal: 
+# Pane 2: robot bringup (ghost:=true overlays unfiltered targets)
+ros2 launch g1_cbf bringup.launch.xml simulator:=true rviz:=true ghost:=true
 ```
-ros2 launch g1_human g1_human_manual.launch.py
+
+### 3. Real Robot (Hardware)
+```bash
+# Pane 1: localization (pick one)
+ros2 launch g1_navigation vicon.launch.xml
+# ros2 launch g1_navigation apriltag_localization.launch.xml
+# ros2 launch g1_navigation rtabmap.launch.xml
+
+# Pane 2: robot bringup (set NIC connected to G1)
+ros2 launch g1_cbf bringup.launch.xml network_interface:=enp130s0
 ```
 
-For several humans, add `num_humans:=3`. Each human gets its own control window, and they start in a row along the world y axis, `human_spacing` (default 1 m) apart.
-
-For a crowd that walks around on its own, without control windows, use
+### 4. Manual Joint / Velocity GUI
+```bash
+ros2 launch g1_cbf bringup_manual.launch.xml simulator:=true rviz:=true
 ```
-ros2 launch g1_human g1_human_crowd.launch.xml num_humans:=20 use_sim_time:=true
-```
-The humans walk between random waypoints in a 10 m square around the origin (`side_length:=`, `center_x:=`, `center_y:=`), at 0.4 to 0.5 m/s (`min_speed:=`, `max_speed:=`), and `seed:=-1` draws a different crowd on every launch. The CBFs accept up to 100 humans, and the 385 nearest robot-human pairs (all pairs of five humans) go into the upper-body QP. The workspace circle (`world_circle_radius` in `g1_cbf/config/params.yaml`) has a radius of 5√2 m, so it passes through the corners of the default square.
-
-You will see a window below
-
-![image](docs/rviz.png)
-
-You can start the RL + CBF with the remote controller. See the [controller](#controls) section for usage instructions.
-
-### Manual Motion
-
-You can also send manual joint commands with the gui, as well as base velocities instead.
-
-In one terminal within the container: 
-```
-ros2 launch g1_cbf bringup_manual.launch.xml rviz:=true simulator:=true
-```
-You will get an additional GUI as shown below. 
 
 ![manual_control](docs/manual_control.png)
 
-### Controller
-
-For safety, the project utilizes a joystick for emergency kill switching and toggling between a default stand pose and the policy. The commands are as follows: 
-
-```
-LB: Kill Switch (toggles full damping mode)
-RB: Toggles between default stand position and RL + Policy
-```
+### Common Launch Args
+| Arg | Default | Notes |
+| --- | --- | --- |
+| `hand_type` | `default` | `default` (rubber), `inspire`, or `dex` (match `robot:` in `unitree_mujoco` `config.yaml`) |
+| `simulator` | `false` | `true` for `unitree_mujoco` (`lo`, `domain_id: 0`); omit and pass `network_interface:=<NIC>` for real G1 |
+| `use_sim_time` | `false` | `true` with simulated humans; `false` with real ZED or real robot |
+| `rviz` / `ghost` | `false` | `rviz:=true` opens RViz; `ghost:=true` shows unfiltered upper-body targets |
 
 ### Stopping the container
 You can stop the running container via
