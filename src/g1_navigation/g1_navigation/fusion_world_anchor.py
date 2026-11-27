@@ -48,10 +48,10 @@ from g1_navigation.apriltag_localization import (
 )
 
 
-DEFAULT_CAMERA_POSE_TOPIC = '/vicon/zed_mini/zed_mini'
+DEFAULT_CAMERA_POSE_TOPIC = '/vicon/zed/zed'
 DEFAULT_WORLD_FRAME = 'world'
 DEFAULT_FUSION_FRAME = 'fusion_world'
-DEFAULT_CAMERA_FRAME = 'zed_mini_left_camera_optical_frame'
+DEFAULT_CAMERA_FRAME = 'zed_left_camera_optical_frame'
 DEFAULT_SAMPLE_COUNT = 100
 DEFAULT_MAX_POSITION_SPREAD_M = 0.01
 DEFAULT_MAX_TILT_WARN_DEG = 3.0

@@ -140,10 +140,10 @@ def test_vicon_launch_anchors_fusion_world_on_one_camera():
     root = ET.parse(VICON_LAUNCH).getroot()
     args = _arguments(root)
     assert args['zed_anchor'] == 'true'
-    # The Vicon subject zed_mini is on the one camera that zedx's
-    # zed_mini.launch.xml names zed_mini.
-    assert args['zed_camera_pose_topic'] == '/vicon/zed_mini/zed_mini'
-    assert args['zed_camera_frame'] == 'zed_mini_left_camera_optical_frame'
+    # The Vicon subject zed is on the one camera that zedx's
+    # zed.launch.xml names zed.
+    assert args['zed_camera_pose_topic'] == '/vicon/zed/zed'
+    assert args['zed_camera_frame'] == 'zed_left_camera_optical_frame'
     assert args['fusion_frame'] == 'fusion_world'
     assert not [name for name in args if name.startswith('zed_mount_')]
 

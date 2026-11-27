@@ -13,10 +13,10 @@
          skeletons and /human/colliders are in fusion_world, which nothing
          here can measure, so this places it in world by hand: a stand-in
          for the Vicon anchor of vicon.launch.xml. With zedx's
-         zed_mini.launch.xml fusion_world is at the camera's left lens,
+         zed.launch.xml fusion_world is at the camera's left lens,
          levelled, x along the camera's heading, so fusion_world_* is the
          camera's pose in world. The x, y and yaw defaults are what the
-         Vicon anchor measured for our ZED Mini on 2026-11-16 (yaw -91.02
+         Vicon anchor measured for our ZED on 2026-11-16 (yaw -91.02
          deg); they are wrong once the camera has moved. fusion_world_z is
          not the lens height (1.702 m): it is lowered so that the skeleton's
          feet stand on the simulated floor, because this camera puts the

@@ -43,19 +43,19 @@
            world <- fusion_world = (world <- subject) (subject <- camera)
                                    (fusion_world <- camera)^-1
          A frame has one parent, so the camera frames stay under
-         fusion_world. zedx's zed_mini.launch.xml runs one ZED Mini without
+         fusion_world. zedx's zed.launch.xml runs one ZED camera without
          a calibration file: fusion_world is then at the camera's left lens,
          levelled by the camera's IMU, so the whole placement in the room,
          heading included, comes from this Vicon subject.
 
          zed_camera_pose_topic: the Vicon subject on the camera named by
-         zed_camera_frame, here the subject zed_mini on the camera that
-         zed_mini.launch.xml names zed_mini. The subject's origin and axes
+         zed_camera_frame, here the subject zed on the camera that
+         zed.launch.xml names zed. The subject's origin and axes
          have to be the left lens optical frame: z forward out of the lens,
          x to the camera's right, y down. -->
     <arg name="zed_anchor" default="true" description="Publish world -> fusion_world from a Vicon-tracked ZED camera and draw the ZED skeletons"/>
-    <arg name="zed_camera_pose_topic" default="/vicon/zed_mini/zed_mini"/>
-    <arg name="zed_camera_frame" default="zed_mini_left_camera_optical_frame"/>
+    <arg name="zed_camera_pose_topic" default="/vicon/zed/zed"/>
+    <arg name="zed_camera_frame" default="zed_left_camera_optical_frame"/>
     <arg name="fusion_frame" default="fusion_world"/>
 
     <!-- Publishes PoseStamped in world_frame (metres, stamped with its own
