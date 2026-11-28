@@ -320,6 +320,7 @@ def _node(workspace_enabled=True, workspace_cbf_available=True,
     node._pose_lookup = _Lookup(clock, 'workspace -> pelvis', node.tf)
     node._world_pose_lookup = _Lookup(clock, 'world -> pelvis')
     node._cmd_pub = _Publisher()
+    node._authority_pub = _Publisher()
     node._planar_reference_pub = _Publisher()
     node._upper_body_pub = _Publisher() if mimic_upper_body else None
     return node
@@ -1554,3 +1555,23 @@ def test_mimic_feedforward_tracks_mirrored_glide_and_turn_and_resets_on_jump():
     _advance(node, dt)
     _human(node, 5.0, 0.0, yaw)
     assert _velocity(_tick(node)) == [0.0, 0.0, 0.0]
+
+
+def test_authority_topic_tracks_mimic_and_joystick_transitions():
+    node = _node()
+    _human(node, 0.0, 0.0, 0.0)
+    _robot(node, 0.0, 0.0, 0.0)
+
+    _press(node, 1)
+    assert [m.data for m in node._authority_pub.messages] == ['mimic']
+
+    _press(node, 1)
+    assert [m.data for m in node._authority_pub.messages] == [
+        'mimic', 'joystick',
+    ]
+
+    _press(node, 1)
+    node._orchestrator_state_cb(String(data='neutral'))
+    assert [m.data for m in node._authority_pub.messages] == [
+        'mimic', 'joystick', 'mimic', 'joystick',
+    ]

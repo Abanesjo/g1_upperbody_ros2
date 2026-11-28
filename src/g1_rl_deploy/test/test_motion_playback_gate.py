@@ -150,3 +150,60 @@ def test_default_target_matches_joint_order():
         0.0,
         1.01,
     ]
+
+
+def test_toggle_mode_toggles_between_dance_and_default_pose():
+    gate = MODULE.MotionPlaybackGate(toggle_mode=True)
+    gate.handle_orchestrator_state("control")
+
+    assert gate.handle_joy(_buttons(MODULE.START_BUTTON)) is False
+    assert gate.active is True
+    assert gate.next_frame(3) == 0
+    assert gate.next_frame(3) == 1
+
+    # Holding the stick down does not re-toggle.
+    assert gate.handle_joy(_buttons(MODULE.START_BUTTON)) is False
+    assert gate.active is True
+
+    _release(gate)
+    assert gate.handle_joy(_buttons(MODULE.START_BUTTON)) is True
+    assert gate.active is False
+    assert gate.frame_idx == 0
+    assert gate.next_frame(3) is None
+
+    _release(gate)
+    assert gate.handle_joy(_buttons(MODULE.START_BUTTON)) is False
+    assert gate.active is True
+    assert gate.next_frame(3) == 0
+
+
+def test_mimic_outranks_dance_and_blocks_toggle_while_active():
+    gate = MODULE.MotionPlaybackGate(toggle_mode=True, yield_to_mimic=True)
+    gate.handle_orchestrator_state("control")
+    gate.handle_joy(_buttons(MODULE.START_BUTTON))
+    _release(gate)
+    assert gate.next_frame(3) == 0
+
+    # Entering mimic stops playback immediately without requesting a default pose.
+    gate.handle_authority("mimic")
+    assert gate.active is False
+    assert gate.frame_idx == 0
+    assert gate.next_frame(3) is None
+
+    # Both start and stop presses are ignored while mimic owns the upper body.
+    assert gate.handle_joy(_buttons(MODULE.START_BUTTON)) is False
+    assert gate.active is False
+    assert gate.handle_joy(_buttons(MODULE.STOP_BUTTON)) is False
+    assert gate.active is False
+
+    # Leaving mimic stays at default (does not auto-resume) and requires a fresh press.
+    gate.handle_joy(_buttons(MODULE.START_BUTTON))
+    gate.handle_authority("joystick")
+    assert gate.active is False
+    assert gate.handle_joy(_buttons(MODULE.START_BUTTON)) is False
+    assert gate.active is False
+
+    _release(gate)
+    assert gate.handle_joy(_buttons(MODULE.START_BUTTON)) is False
+    assert gate.active is True
+    assert gate.next_frame(3) == 0

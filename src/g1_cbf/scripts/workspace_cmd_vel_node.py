@@ -238,6 +238,9 @@ class WorkspaceCmdVelNode(Node):
         self._neutral_positions = []
 
         self._cmd_pub = self.create_publisher(Twist, '/cmd_vel', SENSOR_QOS)
+        self._authority_pub = self.create_publisher(
+            String, '/cmd_vel/authority', STATE_QOS
+        )
         self._planar_reference_pub = self.create_publisher(
             PointStamped,
             '/cbf/planar_reference_point',
@@ -278,6 +281,7 @@ class WorkspaceCmdVelNode(Node):
                 SENSOR_QOS,
             )
         self.create_timer(1.0 / self._rate_hz, self._tick)
+        self._publish_authority()
 
         self.get_logger().info(
             'Workspace velocity authority ready: joystick default, '
@@ -563,7 +567,13 @@ class WorkspaceCmdVelNode(Node):
                 )
         elif authority == AUTHORITY_MIMIC:
             self._neutral_ticks_left = 0
+        self._publish_authority()
         self.get_logger().info(f'cmd_vel authority: {authority}')
+
+    def _publish_authority(self):
+        pub = getattr(self, '_authority_pub', None)
+        if pub is not None:
+            pub.publish(String(data=self._authority))
 
     def _control_available(self):
         return (

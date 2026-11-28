@@ -33,6 +33,7 @@ CSV_FPS = 15.0  # Native frame rate of the CSV motion data
 STOP_BUTTON = 9
 START_BUTTON = 10
 CONTROL_STATE = "control"
+MIMIC_AUTHORITY = "mimic"
 
 DEFAULT_UPPER_BODY_TARGET = [
     0.0,
@@ -56,18 +57,35 @@ def _button_pressed(buttons, index):
 class MotionPlaybackGate:
     """Pure playback state machine shared by the node and unit tests."""
 
-    def __init__(self, loop=True, orchestrator_required=True):
+    def __init__(
+        self,
+        loop=True,
+        orchestrator_required=True,
+        toggle_mode=False,
+        yield_to_mimic=False,
+    ):
         self.loop = loop
         self.orchestrator_required = orchestrator_required
+        self.toggle_mode = toggle_mode
+        self.yield_to_mimic = yield_to_mimic
         self.active = False
         self.frame_idx = 0
         self.orchestrator_state = None
+        self.mimic_active = False
         self._start_pressed = False
         self._stop_pressed = False
 
     def stop_and_reset(self):
         self.active = False
         self.frame_idx = 0
+
+    def handle_authority(self, authority):
+        """Yield playback whenever mimic owns the upper body."""
+        if not self.yield_to_mimic:
+            return
+        self.mimic_active = authority == MIMIC_AUTHORITY
+        if self.mimic_active:
+            self.stop_and_reset()
 
     def handle_orchestrator_state(self, state):
         """Return True when stopping active playback needs a safe target."""
@@ -91,6 +109,9 @@ class MotionPlaybackGate:
         self._start_pressed = start_pressed
         self._stop_pressed = stop_pressed
 
+        if self.mimic_active:
+            return False
+
         if stop_rising:
             self.stop_and_reset()
             return True
@@ -104,13 +125,16 @@ class MotionPlaybackGate:
             or self.orchestrator_state == CONTROL_STATE
         )
         if start_rising and control_allowed:
+            if self.toggle_mode and self.active:
+                self.stop_and_reset()
+                return True
             self.active = True
             self.frame_idx = 0
         return False
 
     def next_frame(self, frame_count):
         """Return the next frame index, or None when playback is inactive."""
-        if not self.active or frame_count <= 0:
+        if not self.active or self.mimic_active or frame_count <= 0:
             return None
 
         if self.frame_idx >= frame_count:
@@ -136,6 +160,9 @@ class MotionPlaybackNode(Node):
         self.declare_parameter("fps", CSV_FPS)
         self.declare_parameter("loop", True)
         self.declare_parameter("orchestrator_required", True)
+        self.declare_parameter("toggle_mode", False)
+        self.declare_parameter("yield_to_mimic", False)
+        self.declare_parameter("default_target", DEFAULT_UPPER_BODY_TARGET)
 
         motion_file = (
             self.get_parameter("motion_file")
@@ -149,6 +176,23 @@ class MotionPlaybackNode(Node):
             .get_parameter_value()
             .bool_value
         )
+        toggle_mode = (
+            self.get_parameter("toggle_mode").get_parameter_value().bool_value
+        )
+        yield_to_mimic = (
+            self.get_parameter("yield_to_mimic")
+            .get_parameter_value()
+            .bool_value
+        )
+        self.default_target = list(
+            self.get_parameter("default_target")
+            .get_parameter_value()
+            .double_array_value
+        )
+        if len(self.default_target) != len(UPPER_BODY_JOINTS):
+            raise ValueError(
+                f"default_target must have {len(UPPER_BODY_JOINTS)} values"
+            )
         if self.fps <= 0.0:
             raise ValueError("fps must be greater than zero")
 
@@ -174,6 +218,8 @@ class MotionPlaybackNode(Node):
         self.gate = MotionPlaybackGate(
             loop=self.loop,
             orchestrator_required=orchestrator_required,
+            toggle_mode=toggle_mode,
+            yield_to_mimic=yield_to_mimic,
         )
         sensor_qos = QoSProfile(
             depth=1,
@@ -195,10 +241,17 @@ class MotionPlaybackNode(Node):
             self._orchestrator_state_callback,
             state_qos,
         )
+        if yield_to_mimic:
+            self.create_subscription(
+                String,
+                "/cmd_vel/authority",
+                self._authority_callback,
+                state_qos,
+            )
         self.timer = self.create_timer(1.0 / self.fps, self.publish_frame)
         self.get_logger().info(
             "Motion playback is inactive; press Joy button[10] in control "
-            "mode to start"
+            f"mode to {'toggle' if toggle_mode else 'start'}"
         )
 
     def _load_csv(self, path):
@@ -217,14 +270,18 @@ class MotionPlaybackNode(Node):
 
     def _joy_callback(self, msg):
         if self.gate.handle_joy(msg.buttons):
-            self._publish_positions(DEFAULT_UPPER_BODY_TARGET)
-            self.get_logger().info(
-                "Motion stopped and reset by Joy button[9]"
-            )
+            self._publish_positions(self.default_target)
+            self.get_logger().info("Motion stopped and reset to default pose")
+
+    def _authority_callback(self, msg):
+        was_active = self.gate.active
+        self.gate.handle_authority(msg.data)
+        if was_active and not self.gate.active:
+            self.get_logger().info("Motion yielded to mimic mode")
 
     def _orchestrator_state_callback(self, msg):
         if self.gate.handle_orchestrator_state(msg.data):
-            self._publish_positions(DEFAULT_UPPER_BODY_TARGET)
+            self._publish_positions(self.default_target)
             self.get_logger().info(
                 "Motion stopped and reset on orchestrator transition"
             )
