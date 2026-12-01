@@ -6,7 +6,7 @@
        square around the origin. -->
   <arg name="use_sim_time" default="false"/>
   <arg name="num_humans" default="2" description="Number of humans; the CBF nodes take up to 100"/>
-  <arg name="side_length" default="2.4" description="Side of the square the humans walk in [m]"/>
+  <arg name="side_length" default="4" description="Side of the square the humans walk in [m]"/>
   <arg name="center_x" default="0.0" description="World x of the centre of the square [m]"/>
   <arg name="center_y" default="0.0" description="World y of the centre of the square [m]"/>
   <arg name="seed" default="0" description="Random seed of the crowd; -1 draws a different crowd on every launch"/>

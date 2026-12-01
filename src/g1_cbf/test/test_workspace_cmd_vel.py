@@ -64,13 +64,14 @@ def _center_node(goal_facing=False):
     return SimpleNamespace(
         get_clock=lambda: SimpleNamespace(now=lambda: None),
         _last_center_time=None,
-        _center_position_deadzone=0.05,
+        _center_position_deadzone=0.25,
         _center_kp_linear=0.5,
         _center_kd_linear=0.05,
-        _center_yaw_deadzone=math.radians(15.0),
+        _center_yaw_deadzone=math.radians(2.0),
         _center_kp_yaw=1.0,
         _center_kd_yaw=0.05,
         _goal_facing=goal_facing,
+        _goal_facing_distance=0.5,
         _max_linear_x=1.0,
         _max_reverse_x=0.5,
         _max_linear_y=0.5,
@@ -134,22 +135,29 @@ def test_goal_facing_reaches_full_forward_speed_when_facing_the_centre():
     assert cmd.angular.z == pytest.approx(0.0)
 
 
-def test_goal_facing_turns_only_as_far_as_forward_is_faster():
+def test_goal_facing_zones_outside_half_metre_strafe_and_stop():
     node = _center_node(goal_facing=True)
 
-    # With the centre 90 degrees to the left, the P term asks for 0.5 m/s per
-    # metre. At 1.5 m that is 0.75 m/s, halfway from the 0.5 m/s lateral
-    # limit to the 1.0 m/s forward one, so the full-rate turn is halved.
-    halfway = _center_command(node, 1.5, 0.0, math.pi / 2)
-    # At 0.8 m the 0.4 m/s fits the lateral limit: it walks without turning.
-    near = _center_command(node, 0.8, 0.0, math.pi / 2)
-    # Inside the position deadzone it neither walks nor turns back to the
-    # captured heading.
-    arrived = _center_command(node, 0.02, 0.0, 2.0)
+    # Beyond 0.5 m (at +0.8 m, facing +y): centre is to the left, so it walks
+    # left and turns left toward the centre.
+    far = _center_command(node, 0.8, 0.0, math.pi / 2)
+    assert far.linear.y == pytest.approx(0.4)
+    assert far.angular.z == pytest.approx(1.0)
 
-    assert halfway.angular.z == pytest.approx(0.5)
-    assert near.angular.z == pytest.approx(0.0)
-    assert near.linear.y == pytest.approx(0.4)
+    # Within 0.5 m and beyond 0.25 m (at +0.4 m, facing +y): faces workspace +x
+    # (turns right toward yaw=0) while strafing to the centre.
+    near = _center_command(node, 0.4, 0.0, math.pi / 2)
+    assert near.linear.x == pytest.approx(0.0)
+    assert near.linear.y == pytest.approx(0.2)
+    assert near.angular.z == pytest.approx(-1.0)
+
+    # Within 0.25 m: linear velocity stops; aligns to workspace +x if outside
+    # +-2 deg, and stops completely once within +-2 deg.
+    turning_at_goal = _center_command(node, 0.2, 0.0, math.radians(10.0))
+    assert (turning_at_goal.linear.x, turning_at_goal.linear.y) == (0.0, 0.0)
+    assert turning_at_goal.angular.z == pytest.approx(-math.radians(10.0))
+
+    arrived = _center_command(node, 0.2, 0.0, math.radians(1.5))
     assert (arrived.linear.x, arrived.linear.y, arrived.angular.z) == (
         0.0, 0.0, 0.0,
     )

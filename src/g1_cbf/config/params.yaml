@@ -145,13 +145,14 @@ workspace_cmd_vel_node:
     center_kd_linear: 0.05
     center_kp_yaw: 1.0
     center_kd_yaw: 0.05
-    center_position_deadzone: 0.05
-    center_yaw_deadzone_deg: 15.0
-    # Return-to-centre (button 0). false: keep the captured heading and walk
-    # there in any direction. true: turn to face the centre while walking
-    # there, as far as forward is faster (fully beyond 2 m, not within 1 m
-    # with these gains and limits), then stop with whatever heading it has.
+    center_position_deadzone: 0.25
+    center_yaw_deadzone_deg: 2.0
+    # Return-to-centre (button 0). false: face workspace +x everywhere and walk
+    # there in any direction. true: outside goal_facing_distance turn toward
+    # the centre and walk forward; within it face workspace +x and strafe to
+    # the centre, stopping linear motion inside center_position_deadzone.
     goal_facing: true
+    goal_facing_distance: 0.5
     max_linear_x: 1.0
     max_reverse_x: 0.5
     max_linear_y: 0.5

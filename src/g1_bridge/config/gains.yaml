@@ -7,14 +7,15 @@ g1_bridge_node:
       left_hip_roll_joint:     {kp: 99.1,  kd: 6.3}
       left_hip_yaw_joint:      {kp: 40.2,  kd: 2.6}
       left_knee_joint:         {kp: 99.1,  kd: 6.3}
-      left_ankle_pitch_joint:  {kp: 28.5,  kd: 1.8}
-      left_ankle_roll_joint:   {kp: 28.5,  kd: 1.8}
+      # Ankle kd boosted 1.8 -> 3.0 to damp standing sway (band-aid for old policy)
+      left_ankle_pitch_joint:  {kp: 28.5,  kd: 3.0}
+      left_ankle_roll_joint:   {kp: 28.5,  kd: 3.0}
       right_hip_pitch_joint:   {kp: 40.2,  kd: 2.6}
       right_hip_roll_joint:    {kp: 99.1,  kd: 6.3}
       right_hip_yaw_joint:     {kp: 40.2,  kd: 2.6}
       right_knee_joint:        {kp: 99.1,  kd: 6.3}
-      right_ankle_pitch_joint: {kp: 28.5,  kd: 1.8}
-      right_ankle_roll_joint:  {kp: 28.5,  kd: 1.8}
+      right_ankle_pitch_joint: {kp: 28.5,  kd: 3.0}
+      right_ankle_roll_joint:  {kp: 28.5,  kd: 3.0}
       # ORIGINAL waist and arm gains, the ones the policies trained with.
       # To go back, uncomment this block and comment out the one below.
       # # Waist: 7520_14 (yaw), dual 5020 (roll/pitch)

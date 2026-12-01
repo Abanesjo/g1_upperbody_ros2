@@ -163,9 +163,10 @@ class WorkspaceCmdVelNode(Node):
         self.declare_parameter('center_kd_linear', 0.05)
         self.declare_parameter('center_kp_yaw', 1.0)
         self.declare_parameter('center_kd_yaw', 0.05)
-        self.declare_parameter('center_position_deadzone', 0.05)
-        self.declare_parameter('center_yaw_deadzone_deg', 15.0)
+        self.declare_parameter('center_position_deadzone', 0.25)
+        self.declare_parameter('center_yaw_deadzone_deg', 2.0)
         self.declare_parameter('goal_facing', False)
+        self.declare_parameter('goal_facing_distance', 0.5)
         self.declare_parameter('max_linear_x', 0.5)
         self.declare_parameter('max_reverse_x', 0.5)
         self.declare_parameter('max_linear_y', 0.5)
@@ -337,6 +338,7 @@ class WorkspaceCmdVelNode(Node):
             float(value('center_yaw_deadzone_deg'))
         )
         self._goal_facing = bool(value('goal_facing'))
+        self._goal_facing_distance = float(value('goal_facing_distance'))
         self._max_linear_x = float(value('max_linear_x'))
         self._max_reverse_x = float(value('max_reverse_x'))
         self._max_linear_y = float(value('max_linear_y'))
@@ -376,6 +378,7 @@ class WorkspaceCmdVelNode(Node):
             'mimic_position_deadzone': self._mimic_position_deadzone,
             'mimic_yaw_deadzone_deg': self._mimic_yaw_deadzone,
             'mimic_neutral_publish_sec': self._mimic_neutral_publish_sec,
+            'goal_facing_distance': self._goal_facing_distance,
         }
         for name, value in nonnegative.items():
             if value < 0.0:
@@ -884,35 +887,21 @@ class WorkspaceCmdVelNode(Node):
                 ) / dt
 
         position_error = -position
+        distance = float(np.linalg.norm(position_error))
         desired_ws = np.zeros(2, dtype=np.float64)
-        if np.linalg.norm(position_error) > self._center_position_deadzone:
+        if distance > self._center_position_deadzone:
             desired_ws = (
                 self._center_kp_linear * position_error
                 - self._center_kd_linear * velocity_ws
             )
         desired_body = workspace_to_body(desired_ws, yaw)
 
-        if self._goal_facing:
-            # Turn toward the centre while walking to it, as far as facing it
-            # is faster: not at all while the commanded speed fits the slowest
-            # direction's limit, fully once it needs the forward limit. Near
-            # the centre, where the bearing gets noisy, the robot therefore
-            # stops turning and keeps whatever heading it arrives with.
+        if self._goal_facing and distance > self._goal_facing_distance:
             yaw_error = wrap_angle(
                 math.atan2(position_error[1], position_error[0]) - yaw
             )
-            slow_limit = min(self._max_reverse_x, self._max_linear_y)
-            turn_weight = 0.0
-            if self._max_linear_x > slow_limit:
-                turn_weight = float(np.clip(
-                    (np.linalg.norm(desired_ws) - slow_limit)
-                    / (self._max_linear_x - slow_limit),
-                    0.0,
-                    1.0,
-                ))
         else:
             yaw_error = wrap_angle(-yaw)
-            turn_weight = 1.0
         desired_yaw_rate = 0.0
         if abs(yaw_error) > self._center_yaw_deadzone:
             desired_yaw_rate = (
@@ -941,7 +930,7 @@ class WorkspaceCmdVelNode(Node):
         cmd.linear.y = float(np.clip(
             desired_body[1], -self._max_linear_y, self._max_linear_y
         ))
-        cmd.angular.z = turn_weight * float(np.clip(
+        cmd.angular.z = float(np.clip(
             desired_yaw_rate, -self._max_angular_z, self._max_angular_z
         ))
         return cmd
