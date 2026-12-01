@@ -1,6 +1,6 @@
 <launch>
   <arg name="wbc" default="false"/>
-  <arg name="policy_type" default="gru_mlp"/>
+  <arg name="policy_type" default="mlp"/>
   <arg name="hand_type" default="default"/>
 
   <node pkg="g1_rl_deploy" exec="g1_rl_deploy_node" name="g1_rl_deploy_node" output="screen">

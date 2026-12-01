@@ -1,6 +1,6 @@
 g1_rl_deploy_node:
   ros__parameters:
-    policy_type: gru_mlp  # gru_mlp (or gru) / mlp
+    policy_type: mlp      # mlp / gru_mlp (or gru)
     hand_type: default    # default / inspire
     policy_path: ""       # optional direct override
     policy_paths:

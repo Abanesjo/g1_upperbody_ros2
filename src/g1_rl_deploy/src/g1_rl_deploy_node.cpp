@@ -292,13 +292,13 @@ public:
                        running_policy_(false), state_received_(false) {
 
         // Declare parameters
-        this->declare_parameter<std::string>("policy_type", "gru_mlp");
+        this->declare_parameter<std::string>("policy_type", "mlp");
         this->declare_parameter<std::string>("hand_type", "default");
         this->declare_parameter<std::string>("policy_path", "");
         this->declare_parameter<std::string>("policy_paths.gru_mlp.default",
-            "/workspace/ros2_ws/install/g1_rl_deploy/share/g1_rl_deploy/models_isaaclab/g1_vel_gru_default/policy.onnx");
+            "/workspace/ros2_ws/install/g1_rl_deploy/share/g1_rl_deploy/models_isaaclab/gru_mlp_pd/policy.onnx");
         this->declare_parameter<std::string>("policy_paths.gru_mlp.inspire",
-            "/workspace/ros2_ws/install/g1_rl_deploy/share/g1_rl_deploy/models_isaaclab/g1_vel_gru_inspire/policy.onnx");
+            "/workspace/ros2_ws/install/g1_rl_deploy/share/g1_rl_deploy/models_isaaclab/gru_mlp_pd/policy.onnx");
         this->declare_parameter<std::string>("policy_paths.mlp.default",
             "/workspace/ros2_ws/install/g1_rl_deploy/share/g1_rl_deploy/models_isaaclab/g1_vel_mlp_default/policy.onnx");
         this->declare_parameter<std::string>("policy_paths.mlp.inspire",
