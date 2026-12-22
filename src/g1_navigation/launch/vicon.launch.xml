@@ -6,7 +6,7 @@
          bringup launches, which must run with use_sim_time:=false, and
          (zed_anchor) a static world -> fusion_world for the ZED skeletons. -->
     <arg name="vicon_client" default="true" description="Start vicon_receiver here; set false if it already runs elsewhere"/>
-    <arg name="hostname" default="10.42.0.123" description="Vicon server (Tracker/Nexus) address"/>
+    <arg name="hostname" default="192.168.0.185" description="Vicon server (Tracker/Nexus) address"/>
     <arg name="vicon_pose_topic" default="/vicon/unitree_g1/unitree_g1" description="vicon_receiver topic /vicon/SUBJECT/SEGMENT"/>
     <arg name="vicon_child_frame" default="unitree_g1_unitree_g1" description="Frame name of the subject (SUBJECT_SEGMENT), as vicon_receiver broadcasts it on /vicon/tf"/>
     <arg name="world_frame" default="world"/>
