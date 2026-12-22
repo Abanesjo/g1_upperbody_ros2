@@ -48,13 +48,13 @@
          heading included, comes from this Vicon subject.
 
          zed_camera_pose_topic: the Vicon subject on the camera named by
-         zed_camera_frame, here the subject zed on the camera that
-         zed.launch.xml names zed. The subject's origin and axes must match
-         the left lens frame: x forward out of the lens, y to the camera's
-         left, z up. -->
+         zed_camera_frame, here serial 46229474 (zed_center in
+         zedx_driver_ros2's body_tracking.yaml / calibration.json). The
+         subject's origin and axes must match the left lens frame: x forward
+         out of the lens, y to the camera's left, z up. -->
     <arg name="zed_anchor" default="true" description="Publish world -> fusion_world from a Vicon-tracked ZED camera and draw the ZED skeletons"/>
-    <arg name="zed_camera_pose_topic" default="/vicon/zed/zed"/>
-    <arg name="zed_camera_frame" default="zed_left_camera_frame"/>
+    <arg name="zed_camera_pose_topic" default="/vicon/zed_46229474/zed_46229474"/>
+    <arg name="zed_camera_frame" default="zed_center_left_camera_frame"/>
     <arg name="fusion_frame" default="fusion_world"/>
 
     <!-- Publishes PoseStamped in world_frame (metres, stamped with its own
