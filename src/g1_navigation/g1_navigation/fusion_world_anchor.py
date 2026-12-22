@@ -2,15 +2,12 @@
 Anchor the ZED fusion frame in the Vicon world from one tracked camera.
 
 zedx_driver_ros2 publishes skeletons in ``fusion_world`` and the static TF
-``fusion_world -> <camera>_left_camera_optical_frame`` for every camera.
-Vicon tracks the same camera as a subject whose origin and axes are the left
-lens optical frame (z forward, x right, y down).  Despite its name, zedx's
-``<camera>_left_camera_optical_frame`` has the ZED SDK's x forward, y left,
-z up axes; ``SUBJECT_TO_CAMERA`` is the fixed rotation between the two.
+``fusion_world -> <camera>_left_camera_frame`` for every camera (origin at
+the left lens, x forward, y left, z up).  Vicon tracks the same camera as a
+subject with the same origin and axes (left lens, x forward, y left, z up).
 Averaging the Vicon pose over a short window and composing
 
-    world <- fusion_world = (world <- subject) (subject <- camera)
-                            (fusion_world <- camera)^-1
+    world <- fusion_world = (world <- camera) (fusion_world <- camera)^-1
 
 gives one static transform ``world -> fusion_world``.  A TF frame has only one
 parent, so the camera frames stay children of ``fusion_world``; the camera is
@@ -51,7 +48,7 @@ from g1_navigation.apriltag_localization import (
 DEFAULT_CAMERA_POSE_TOPIC = '/vicon/zed/zed'
 DEFAULT_WORLD_FRAME = 'world'
 DEFAULT_FUSION_FRAME = 'fusion_world'
-DEFAULT_CAMERA_FRAME = 'zed_left_camera_optical_frame'
+DEFAULT_CAMERA_FRAME = 'zed_left_camera_frame'
 DEFAULT_SAMPLE_COUNT = 100
 DEFAULT_MAX_POSITION_SPREAD_M = 0.01
 DEFAULT_MAX_TILT_WARN_DEG = 3.0
@@ -63,29 +60,8 @@ Quaternion = Tuple[float, float, float, float]
 Pose = Tuple[Vector3, Quaternion]
 
 
-def quaternion_from_rpy(roll: float, pitch: float, yaw: float) -> Quaternion:
-    """Fixed-axis roll, pitch, yaw, as static_transform_publisher reads them."""
-    cr, sr = math.cos(0.5 * roll), math.sin(0.5 * roll)
-    cp, sp = math.cos(0.5 * pitch), math.sin(0.5 * pitch)
-    cy, sy = math.cos(0.5 * yaw), math.sin(0.5 * yaw)
-    return (
-        sr * cp * cy - cr * sp * sy,
-        cr * sp * cy + sr * cp * sy,
-        cr * cp * sy - sr * sp * cy,
-        cr * cp * cy + sr * sp * sy,
-    )
-
-
-# The zedx camera frame (x forward, y left, z up) in the Vicon subject frame
-# (z forward, x right, y down), both at the left lens.
-SUBJECT_TO_CAMERA: Pose = (
-    (0.0, 0.0, 0.0),
-    quaternion_from_rpy(math.pi / 2.0, -math.pi / 2.0, 0.0),
-)
-
-
 def rpy_from_quaternion(quaternion: Quaternion) -> Vector3:
-    """Inverse of :func:`quaternion_from_rpy`."""
+    """Fixed-axis roll, pitch, yaw from a quaternion."""
     x, y, z, w = normalize_quaternion(quaternion)
     roll = math.atan2(2.0 * (w * x + y * z), 1.0 - 2.0 * (x * x + y * y))
     pitch = math.asin(max(-1.0, min(1.0, 2.0 * (w * y - z * x))))
@@ -116,14 +92,9 @@ def pose_inverse(pose: Pose) -> Pose:
     return (tuple(-value for value in rotated), inverse_quaternion)
 
 
-def anchor_pose(
-    world_to_subject: Pose,
-    subject_to_optical: Pose,
-    fusion_to_optical: Pose,
-) -> Pose:
-    """Return ``world <- fusion`` from the three measured/configured poses."""
-    world_to_optical = pose_compose(world_to_subject, subject_to_optical)
-    return pose_compose(world_to_optical, pose_inverse(fusion_to_optical))
+def anchor_pose(world_to_camera: Pose, fusion_to_camera: Pose) -> Pose:
+    """Return ``world <- fusion`` from ``world <- camera`` and ``fusion <- camera``."""
+    return pose_compose(world_to_camera, pose_inverse(fusion_to_camera))
 
 
 def average_poses(poses: Sequence[Pose]) -> Pose:
@@ -299,7 +270,6 @@ class FusionWorldAnchorNode(Node):
             get('max_position_spread_m'), 'max_position_spread_m')
         self._max_tilt_warn_deg = finite_nonnegative(
             get('max_tilt_warn_deg'), 'max_tilt_warn_deg')
-        self._subject_to_optical = SUBJECT_TO_CAMERA
 
     def _pose_callback(self, message: PoseStamped):
         # Occluded subjects arrive as NaN poses; skip them.
@@ -328,7 +298,7 @@ class FusionWorldAnchorNode(Node):
             )
             return
         try:
-            fusion_to_optical = pose_from_transform(
+            fusion_to_camera = pose_from_transform(
                 self._tf_buffer.lookup_transform(
                     self._fusion_frame,
                     self._camera_frame,
@@ -344,8 +314,7 @@ class FusionWorldAnchorNode(Node):
 
         world_to_fusion = anchor_pose(
             self._window.average(),
-            self._subject_to_optical,
-            fusion_to_optical,
+            fusion_to_camera,
         )
         transform = pose_to_transform(
             world_to_fusion, self._world_frame, self._fusion_frame)
@@ -371,7 +340,7 @@ class FusionWorldAnchorNode(Node):
             self.get_logger().warn(
                 f'{self._fusion_frame} is tilted {tilt:.2f} deg from '
                 f'{self._world_frame}. Both should be gravity-aligned; check '
-                'the Vicon subject axes of the camera (z forward, x right, y down).'
+                'the Vicon subject axes of the camera (x forward, y left, z up).'
             )
 
     def _warn(self, message: str):

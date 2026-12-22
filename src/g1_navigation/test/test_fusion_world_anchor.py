@@ -14,14 +14,23 @@ from g1_navigation.fusion_world_anchor import pose_compose
 from g1_navigation.fusion_world_anchor import pose_from_transform
 from g1_navigation.fusion_world_anchor import pose_inverse
 from g1_navigation.fusion_world_anchor import position_spread
-from g1_navigation.fusion_world_anchor import quaternion_from_rpy
 from g1_navigation.fusion_world_anchor import rpy_from_quaternion
 from g1_navigation.fusion_world_anchor import tilt_deg
 
 
 IDENTITY = ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0))
-# A ROS z-up frame -> camera optical frame (z forward, x right, y down).
-OPTICAL_IN_BODY = quaternion_from_rpy(-math.pi / 2.0, 0.0, -math.pi / 2.0)
+
+
+def _quaternion_from_rpy(roll: float, pitch: float, yaw: float):
+    cr, sr = math.cos(0.5 * roll), math.sin(0.5 * roll)
+    cp, sp = math.cos(0.5 * pitch), math.sin(0.5 * pitch)
+    cy, sy = math.cos(0.5 * yaw), math.sin(0.5 * yaw)
+    return (
+        sr * cp * cy - cr * sp * sy,
+        cr * sp * cy + sr * cp * sy,
+        cr * cp * sy - sr * sp * cy,
+        cr * cp * cy + sr * sp * sy,
+    )
 
 
 def _assert_pose_close(actual, expected, tolerance=1.0e-9):
@@ -67,61 +76,32 @@ def _transform(pose, parent='fusion_world', child='cam_optical'):
     return message
 
 
-def test_rpy_round_trip_matches_static_transform_publisher_convention():
-    # Pure yaw of 90 deg maps x onto y, as tf2 does.
-    quaternion = quaternion_from_rpy(0.0, 0.0, math.pi / 2.0)
-    assert quaternion == pytest.approx(
-        (0.0, 0.0, math.sqrt(0.5), math.sqrt(0.5)))
+def test_rpy_from_quaternion_recovers_fixed_axis_angles():
     rpy = (0.1, -0.2, 2.5)
-    assert rpy_from_quaternion(quaternion_from_rpy(*rpy)) == pytest.approx(rpy)
+    assert rpy_from_quaternion(_quaternion_from_rpy(*rpy)) == pytest.approx(rpy)
 
 
 def test_pose_inverse_composes_to_identity():
-    pose = ((1.0, -2.0, 0.5), quaternion_from_rpy(0.3, -0.1, 1.2))
+    pose = ((1.0, -2.0, 0.5), _quaternion_from_rpy(0.3, -0.1, 1.2))
     _assert_pose_close(pose_compose(pose, pose_inverse(pose)), IDENTITY)
     _assert_pose_close(pose_compose(pose_inverse(pose), pose), IDENTITY)
 
 
 def test_anchor_recovers_world_to_fusion():
     # Ground truth: fusion_world sits 2 m ahead of world, yawed 30 deg.
-    world_to_fusion = ((2.0, 0.5, 0.0), quaternion_from_rpy(0.0, 0.0, 0.52))
-    # Camera 0.94 m above the fusion origin, pitched down 15 deg.
-    fusion_to_optical = pose_compose(
-        ((0.0, 0.0, 0.94), quaternion_from_rpy(0.0, 0.26, 0.0)),
-        ((0.0, 0.0, 0.0), OPTICAL_IN_BODY),
-    )
-    subject_to_optical = ((0.01, -0.03, 0.0), quaternion_from_rpy(0.0, 0.02, 0.0))
-    # What Vicon would report for the subject.
-    world_to_subject = pose_compose(
-        pose_compose(world_to_fusion, fusion_to_optical),
-        pose_inverse(subject_to_optical),
-    )
+    world_to_fusion = ((2.0, 0.5, 0.0), _quaternion_from_rpy(0.0, 0.0, 0.52))
+    # Camera 0.94 m above the fusion origin, pitched down 15 deg (x fwd, y left, z up).
+    fusion_to_camera = ((0.0, 0.0, 0.94), _quaternion_from_rpy(0.0, 0.26, 0.0))
+    world_to_camera = pose_compose(world_to_fusion, fusion_to_camera)
 
-    result = anchor_pose(world_to_subject, subject_to_optical, fusion_to_optical)
+    result = anchor_pose(world_to_camera, fusion_to_camera)
 
     _assert_pose_close(result, world_to_fusion)
     assert tilt_deg(result[1]) == pytest.approx(0.0, abs=1.0e-6)
 
 
-def test_subject_axes_are_the_lens_optical_frame():
-    # zedx camera axes (forward, left, up) expressed in the Vicon subject.
-    rotation = anchor_module.SUBJECT_TO_CAMERA[1]
-    rotate = anchor_module.rotate_vector
-    assert anchor_module.SUBJECT_TO_CAMERA[0] == (0.0, 0.0, 0.0)
-    assert rotate(rotation, (1.0, 0.0, 0.0)) == pytest.approx((0.0, 0.0, 1.0))
-    assert rotate(rotation, (0.0, 1.0, 0.0)) == pytest.approx((-1.0, 0.0, 0.0))
-    assert rotate(rotation, (0.0, 0.0, 1.0)) == pytest.approx((0.0, -1.0, 0.0))
-
-
-def test_identity_mount_means_subject_is_the_optical_frame():
-    world_to_optical = ((1.0, 2.0, 1.4), OPTICAL_IN_BODY)
-    fusion_to_optical = ((0.0, 0.0, 1.4), OPTICAL_IN_BODY)
-    result = anchor_pose(world_to_optical, IDENTITY, fusion_to_optical)
-    _assert_pose_close(result, ((1.0, 2.0, 0.0), (0.0, 0.0, 0.0, 1.0)))
-
-
 def test_average_poses_handles_quaternion_sign_flips():
-    quaternion = quaternion_from_rpy(0.0, 0.0, 0.4)
+    quaternion = _quaternion_from_rpy(0.0, 0.0, 0.4)
     flipped = tuple(-value for value in quaternion)
     poses = [
         ((1.0, 0.0, 0.0), quaternion),
@@ -171,12 +151,11 @@ def _node(sample_count=3, buffer=None, max_spread=0.01):
     node = FusionWorldAnchorNode.__new__(FusionWorldAnchorNode)
     node._world_frame = 'world'
     node._fusion_frame = 'fusion_world'
-    node._camera_frame = 'cam_optical'
-    node._camera_pose_topic = '/vicon/cam/cam'
+    node._camera_frame = 'zed_left_camera_frame'
+    node._camera_pose_topic = '/vicon/zed/zed'
     node._sample_count = sample_count
     node._max_position_spread_m = max_spread
     node._max_tilt_warn_deg = 3.0
-    node._subject_to_optical = IDENTITY
     node._window = PoseWindow(sample_count)
     node._published = False
     node._tf_buffer = buffer or _FakeBuffer()
@@ -208,7 +187,8 @@ def test_callback_skips_occluded_and_wrong_frame_poses():
 
 
 def test_waits_for_samples_then_fusion_tf_then_publishes_once():
-    world_to_optical = ((1.0, 2.0, 1.4), OPTICAL_IN_BODY)
+    pitch = _quaternion_from_rpy(0.0, 0.2, 0.0)
+    world_to_camera = ((1.0, 2.0, 1.4), pitch)
     buffer = _FakeBuffer()
     node = _node(buffer=buffer)
 
@@ -216,12 +196,13 @@ def test_waits_for_samples_then_fusion_tf_then_publishes_once():
     assert node.sent == [] and buffer.lookups == []
 
     for _ in range(3):
-        node._pose_callback(_pose_stamped(world_to_optical))
+        node._pose_callback(_pose_stamped(world_to_camera))
     node._try_publish()
     assert node.sent == []
-    assert buffer.lookups == [('fusion_world', 'cam_optical')]
+    assert buffer.lookups == [('fusion_world', 'zed_left_camera_frame')]
 
-    buffer.transform = _transform(((0.0, 0.0, 1.4), OPTICAL_IN_BODY))
+    buffer.transform = _transform(
+        ((0.0, 0.0, 1.4), pitch), child='zed_left_camera_frame')
     node._try_publish()
     assert len(node.sent) == 1
     transform = node.sent[0]
@@ -248,7 +229,7 @@ def test_moving_camera_is_not_anchored():
 
 
 def test_large_tilt_is_reported():
-    tilted = ((0.0, 0.0, 0.0), quaternion_from_rpy(0.2, 0.0, 0.0))
+    tilted = ((0.0, 0.0, 0.0), _quaternion_from_rpy(0.2, 0.0, 0.0))
     node = _node(buffer=_FakeBuffer(_transform(IDENTITY)))
     for _ in range(3):
         node._pose_callback(_pose_stamped(tilted))

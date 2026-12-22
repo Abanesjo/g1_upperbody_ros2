@@ -37,11 +37,10 @@
 
     <!-- ZED fusion frame. zedx_driver_ros2 publishes skeletons and
          /human/colliders in fusion_world, with static TFs
-         fusion_world -> <camera>_left_camera_optical_frame. One camera is
-         also a Vicon subject; after averaging its pose the anchor node
-         publishes, once,
-           world <- fusion_world = (world <- subject) (subject <- camera)
-                                   (fusion_world <- camera)^-1
+         fusion_world -> <camera>_left_camera_frame. One camera is also a
+         Vicon subject; after averaging its pose the anchor node publishes,
+         once,
+           world <- fusion_world = (world <- camera) (fusion_world <- camera)^-1
          A frame has one parent, so the camera frames stay under
          fusion_world. zedx's zed.launch.xml runs one ZED camera without
          a calibration file: fusion_world is then at the camera's left lens,
@@ -50,12 +49,12 @@
 
          zed_camera_pose_topic: the Vicon subject on the camera named by
          zed_camera_frame, here the subject zed on the camera that
-         zed.launch.xml names zed. The subject's origin and axes
-         have to be the left lens optical frame: z forward out of the lens,
-         x to the camera's right, y down. -->
+         zed.launch.xml names zed. The subject's origin and axes must match
+         the left lens frame: x forward out of the lens, y to the camera's
+         left, z up. -->
     <arg name="zed_anchor" default="true" description="Publish world -> fusion_world from a Vicon-tracked ZED camera and draw the ZED skeletons"/>
     <arg name="zed_camera_pose_topic" default="/vicon/zed/zed"/>
-    <arg name="zed_camera_frame" default="zed_left_camera_optical_frame"/>
+    <arg name="zed_camera_frame" default="zed_left_camera_frame"/>
     <arg name="fusion_frame" default="fusion_world"/>
 
     <!-- Publishes PoseStamped in world_frame (metres, stamped with its own

@@ -143,7 +143,7 @@ def test_vicon_launch_anchors_fusion_world_on_one_camera():
     # The Vicon subject zed is on the one camera that zedx's
     # zed.launch.xml names zed.
     assert args['zed_camera_pose_topic'] == '/vicon/zed/zed'
-    assert args['zed_camera_frame'] == 'zed_left_camera_optical_frame'
+    assert args['zed_camera_frame'] == 'zed_left_camera_frame'
     assert args['fusion_frame'] == 'fusion_world'
     assert not [name for name in args if name.startswith('zed_mount_')]
 
