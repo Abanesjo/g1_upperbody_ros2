@@ -7,3 +7,4 @@
 isaac/*
 references/**
 docker/.env
+src/g1_cbf/bag/**

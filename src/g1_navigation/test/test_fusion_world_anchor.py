@@ -100,6 +100,17 @@ def test_anchor_recovers_world_to_fusion():
     assert tilt_deg(result[1]) == pytest.approx(0.0, abs=1.0e-6)
 
 
+def test_anchor_applies_subject_to_camera_offset():
+    world_to_fusion = ((2.0, 0.5, 0.0), _quaternion_from_rpy(0.0, 0.0, 0.52))
+    fusion_to_camera = ((0.0, 0.0, 0.94), _quaternion_from_rpy(0.0, 0.26, 0.0))
+    subject_to_camera = ((-0.03, -0.05, 0.01), _quaternion_from_rpy(0.04, 0.0, 0.05))
+    world_to_camera = pose_compose(world_to_fusion, fusion_to_camera)
+    world_to_subject = pose_compose(world_to_camera, pose_inverse(subject_to_camera))
+
+    result = anchor_pose(world_to_subject, fusion_to_camera, subject_to_camera)
+    _assert_pose_close(result, world_to_fusion)
+
+
 def test_average_poses_handles_quaternion_sign_flips():
     quaternion = _quaternion_from_rpy(0.0, 0.0, 0.4)
     flipped = tuple(-value for value in quaternion)

@@ -20,12 +20,13 @@
          waist joints. -->
     <arg name="mount_parent_frame" default="torso_link" description="URDF link the Vicon subject is rigidly attached to"/>
     <arg name="mount_frame" default="vicon_mount_frame"/>
+    <!-- Calibrated residual offset (torso_link -> vicon_mount_frame) from multi-view silhouette alignment -->
     <arg name="mount_x" default="0.0"/>
-    <arg name="mount_y" default="0.0"/>
-    <arg name="mount_z" default="0.0"/>
-    <arg name="mount_roll" default="0.0"/>
-    <arg name="mount_pitch" default="0.0"/>
-    <arg name="mount_yaw" default="0.0"/>
+    <arg name="mount_y" default="0.005"/>
+    <arg name="mount_z" default="0.003"/>
+    <arg name="mount_roll" default="0.0201"/>
+    <arg name="mount_pitch" default="0.0246"/>
+    <arg name="mount_yaw" default="0.0529"/>
     <arg name="use_sim_time" default="false"/>
     <!-- false: leave world -> pelvis to another source and only place the
          ZED fusion frame, as with the simulated robot of
@@ -56,6 +57,13 @@
     <arg name="zed_camera_pose_topic" default="/vicon/zed_46229474/zed_46229474"/>
     <arg name="zed_camera_frame" default="zed_center_left_camera_frame"/>
     <arg name="fusion_frame" default="fusion_world"/>
+    <!-- Calibrated rigid offset (Vicon subject zed_46229474 -> zed_center_left_camera_frame) -->
+    <arg name="zed_camera_offset_x" default="-0.031695"/>
+    <arg name="zed_camera_offset_y" default="-0.057626"/>
+    <arg name="zed_camera_offset_z" default="0.012258"/>
+    <arg name="zed_camera_offset_roll" default="0.041218"/>
+    <arg name="zed_camera_offset_pitch" default="-0.000084"/>
+    <arg name="zed_camera_offset_yaw" default="0.054349"/>
 
     <!-- Publishes PoseStamped in world_frame (metres, stamped with its own
          clock), static TF world_frame -> vicon_frame, and TF
@@ -95,6 +103,12 @@
             <param name="world_frame" value="$(var world_frame)"/>
             <param name="fusion_frame" value="$(var fusion_frame)"/>
             <param name="camera_frame" value="$(var zed_camera_frame)"/>
+            <param name="camera_offset_x" value="$(var zed_camera_offset_x)"/>
+            <param name="camera_offset_y" value="$(var zed_camera_offset_y)"/>
+            <param name="camera_offset_z" value="$(var zed_camera_offset_z)"/>
+            <param name="camera_offset_roll" value="$(var zed_camera_offset_roll)"/>
+            <param name="camera_offset_pitch" value="$(var zed_camera_offset_pitch)"/>
+            <param name="camera_offset_yaw" value="$(var zed_camera_offset_yaw)"/>
             <param name="use_sim_time" value="$(var use_sim_time)"/>
         </node>
 

@@ -60,6 +60,19 @@ Quaternion = Tuple[float, float, float, float]
 Pose = Tuple[Vector3, Quaternion]
 
 
+def quaternion_from_rpy(roll: float, pitch: float, yaw: float) -> Quaternion:
+    """Fixed-axis XYZ roll, pitch, yaw to normalized xyzw quaternion."""
+    cr, sr = math.cos(0.5 * roll), math.sin(0.5 * roll)
+    cp, sp = math.cos(0.5 * pitch), math.sin(0.5 * pitch)
+    cy, sy = math.cos(0.5 * yaw), math.sin(0.5 * yaw)
+    return normalize_quaternion((
+        sr * cp * cy - cr * sp * sy,
+        cr * sp * cy + sr * cp * sy,
+        cr * cp * sy - sr * sp * cy,
+        cr * cp * cy + sr * sp * sy,
+    ))
+
+
 def rpy_from_quaternion(quaternion: Quaternion) -> Vector3:
     """Fixed-axis roll, pitch, yaw from a quaternion."""
     x, y, z, w = normalize_quaternion(quaternion)
@@ -92,8 +105,17 @@ def pose_inverse(pose: Pose) -> Pose:
     return (tuple(-value for value in rotated), inverse_quaternion)
 
 
-def anchor_pose(world_to_camera: Pose, fusion_to_camera: Pose) -> Pose:
-    """Return ``world <- fusion`` from ``world <- camera`` and ``fusion <- camera``."""
+def anchor_pose(
+    world_to_subject: Pose,
+    fusion_to_camera: Pose,
+    subject_to_camera: Optional[Pose] = None,
+) -> Pose:
+    """Return ``world <- fusion`` from ``world <- subject``, ``subject <- camera``, and ``fusion <- camera``."""
+    world_to_camera = (
+        pose_compose(world_to_subject, subject_to_camera)
+        if subject_to_camera is not None
+        else world_to_subject
+    )
     return pose_compose(world_to_camera, pose_inverse(fusion_to_camera))
 
 
@@ -244,6 +266,14 @@ class FusionWorldAnchorNode(Node):
             'sample_count': DEFAULT_SAMPLE_COUNT,
             'max_position_spread_m': DEFAULT_MAX_POSITION_SPREAD_M,
             'max_tilt_warn_deg': DEFAULT_MAX_TILT_WARN_DEG,
+            # Rigid offset (subject <- left_camera_frame) compensating for
+            # Vicon marker frame misalignment relative to the left optical lens.
+            'camera_offset_x': 0.0,
+            'camera_offset_y': 0.0,
+            'camera_offset_z': 0.0,
+            'camera_offset_roll': 0.0,
+            'camera_offset_pitch': 0.0,
+            'camera_offset_yaw': 0.0,
         }
         for name, value in defaults.items():
             self.declare_parameter(name, value)
@@ -270,6 +300,15 @@ class FusionWorldAnchorNode(Node):
             get('max_position_spread_m'), 'max_position_spread_m')
         self._max_tilt_warn_deg = finite_nonnegative(
             get('max_tilt_warn_deg'), 'max_tilt_warn_deg')
+        offset_xyz = tuple(
+            float(get(f'camera_offset_{axis}')) for axis in ('x', 'y', 'z'))
+        offset_rpy = tuple(
+            float(get(f'camera_offset_{axis}'))
+            for axis in ('roll', 'pitch', 'yaw'))
+        if not all(math.isfinite(v) for v in (*offset_xyz, *offset_rpy)):
+            raise ValueError('camera_offset parameters must be finite')
+        self._subject_to_camera: Pose = (
+            offset_xyz, quaternion_from_rpy(*offset_rpy))
 
     def _pose_callback(self, message: PoseStamped):
         # Occluded subjects arrive as NaN poses; skip them.
@@ -315,6 +354,7 @@ class FusionWorldAnchorNode(Node):
         world_to_fusion = anchor_pose(
             self._window.average(),
             fusion_to_camera,
+            getattr(self, '_subject_to_camera', None),
         )
         transform = pose_to_transform(
             world_to_fusion, self._world_frame, self._fusion_frame)

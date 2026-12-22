@@ -169,6 +169,12 @@ def test_vicon_launch_anchors_fusion_world_on_one_camera():
         'world_frame': '$(var world_frame)',
         'fusion_frame': '$(var fusion_frame)',
         'camera_frame': '$(var zed_camera_frame)',
+        'camera_offset_x': '$(var zed_camera_offset_x)',
+        'camera_offset_y': '$(var zed_camera_offset_y)',
+        'camera_offset_z': '$(var zed_camera_offset_z)',
+        'camera_offset_roll': '$(var zed_camera_offset_roll)',
+        'camera_offset_pitch': '$(var zed_camera_offset_pitch)',
+        'camera_offset_yaw': '$(var zed_camera_offset_yaw)',
         'use_sim_time': '$(var use_sim_time)',
     }
 
