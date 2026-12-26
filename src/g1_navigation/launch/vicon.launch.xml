@@ -23,7 +23,7 @@
     <!-- Calibrated residual offset (torso_link -> vicon_mount_frame) from multi-view silhouette alignment -->
     <arg name="mount_x" default="0.0"/>
     <arg name="mount_y" default="0.005"/>
-    <arg name="mount_z" default="0.003"/>
+    <arg name="mount_z" default="0.171"/>
     <arg name="mount_roll" default="0.0201"/>
     <arg name="mount_pitch" default="0.0246"/>
     <arg name="mount_yaw" default="0.0529"/>
@@ -58,12 +58,12 @@
     <arg name="zed_camera_frame" default="zed_center_left_camera_frame"/>
     <arg name="fusion_frame" default="fusion_world"/>
     <!-- Calibrated rigid offset (Vicon subject zed_46229474 -> zed_center_left_camera_frame) -->
-    <arg name="zed_camera_offset_x" default="-0.031695"/>
-    <arg name="zed_camera_offset_y" default="-0.057626"/>
-    <arg name="zed_camera_offset_z" default="0.012258"/>
-    <arg name="zed_camera_offset_roll" default="0.041218"/>
-    <arg name="zed_camera_offset_pitch" default="-0.000084"/>
-    <arg name="zed_camera_offset_yaw" default="0.054349"/>
+    <arg name="zed_camera_offset_x" default="0.041422"/>
+    <arg name="zed_camera_offset_y" default="0.039939"/>
+    <arg name="zed_camera_offset_z" default="-0.000135"/>
+    <arg name="zed_camera_offset_roll" default="0.002280"/>
+    <arg name="zed_camera_offset_pitch" default="-0.013673"/>
+    <arg name="zed_camera_offset_yaw" default="0.041639"/>
 
     <!-- Publishes PoseStamped in world_frame (metres, stamped with its own
          clock), static TF world_frame -> vicon_frame, and TF

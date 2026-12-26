@@ -2,7 +2,7 @@ g1_cbf_node:
   ros__parameters:
     dt: 0.01
     internal_margin_phi: 0.08  # [m], minimum clearance margin for self-collision
-    external_margin_phi: 0.44  # [m], minimum clearance margin for human-robot collision
+    external_margin_phi: 0.6  # [m], minimum clearance margin for human-robot collision
     internal_gamma: 3.5        # CBF gain for self-collision
     external_gamma: 1.4        # CBF gain for human-robot collision
     K: 12.0           # proportional speed gain
@@ -197,7 +197,7 @@ cmd_vel_cbf_node:
     external_gamma: 3.2
     # Also set in the g1_cbf_viz_node section above, for the drawn disc.
     pelvis_collider_radius: 0.74
-    world_circle_radius: 1.5
+    world_circle_radius: 2.5
     workspace_margin: 0.22
     human_vel_gain: 1.0
     cmd_vel_limits:  # the policy's trained range, as in g1_rl_deploy config.yaml
@@ -243,6 +243,6 @@ origin_cmd_vel_publisher_node:
 
 pelvis_circle_publisher_node:
   ros__parameters:
-    world_circle_radius: 1.5
+    world_circle_radius: 2.5
     height: 0.5
     workspace_frame: "workspace"
